@@ -1,13 +1,18 @@
 import errno
 import json
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import BinaryIO
 
 import pytest
 
 from baccy.backup import BackupLock, run_backup
 from baccy.catalog import Catalog
+from baccy.copy import _write_stream
+from baccy.importer import _verify_session, import_recs
 from baccy.models import PathSource, Settings
 
 
@@ -131,6 +136,96 @@ def test_backup_lock_is_at_backup_root(tmp_path: Path) -> None:
     with BackupLock(tmp_path) as lock:
         assert lock.path == tmp_path / '.lock'
         assert lock.path.exists()
+
+
+@pytest.mark.parametrize('same_destination', [False, True])
+def test_import_can_publish_while_backup_is_copying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_destination: bool
+) -> None:
+    recordings = tmp_path / 'recordings'
+    relative = Path('concert/session/session-record.jsonl')
+    journal = recordings / relative
+    journal.parent.mkdir(parents=True)
+    original = '{"type":"header","project_name":"concert"}\n'
+    journal.write_text(original)
+
+    source = tmp_path / 'source'
+    backup_file = relative if same_destination else Path('photo.jpg')
+    (source / backup_file).parent.mkdir(parents=True)
+    (source / backup_file).write_text('{"type":"header"}\n')
+    settings = _settings(source, tmp_path / 'backup')
+    destination = settings.backup_root / 'audio' / relative
+    copying = threading.Event()
+    resume = threading.Event()
+
+    def pause_copy(
+        input_file: BinaryIO, output_file: BinaryIO, size: int
+    ) -> tuple[str, bytes]:
+        copying.set()
+        assert resume.wait(timeout=10)
+        return _write_stream(input_file, output_file, size)
+
+    monkeypatch.setattr('baccy.copy._write_stream', pause_copy)
+    monkeypatch.setattr('baccy.catalog._COMPACT_AFTER', 1)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        backup = executor.submit(run_backup, settings)
+        try:
+            assert copying.wait(timeout=10)
+            imported = executor.submit(import_recs, [recordings], settings, True, None)
+            assert imported.result(timeout=5).copied == 1
+            assert destination.read_text() == original
+        finally:
+            resume.set()
+        result = backup.result(timeout=10)
+
+    assert destination.read_text() == original
+    assert result.deferred == int(same_destination)
+    assert result.copied == int(not same_destination)
+    catalog = Catalog(settings.backup_root)
+    session = (Path('audio') / relative).parent
+    assert catalog.latest(str(journal.parent), session, 'import') is not None
+    if not same_destination:
+        assert catalog.latest('source', backup_file) is not None
+
+
+def test_import_reports_conflict_if_backup_publishes_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    relative = Path('concert/session/session-record.jsonl')
+    source = tmp_path / 'source'
+    (source / relative).parent.mkdir(parents=True)
+    original = '{"type":"header"}\n'
+    (source / relative).write_text(original)
+    recordings = tmp_path / 'recordings'
+    (recordings / relative).parent.mkdir(parents=True)
+    (recordings / relative).write_text('{"type":"header","project_name":"concert"}\n')
+    settings = _settings(source, tmp_path / 'backup')
+    destination = settings.backup_root / 'audio' / relative
+    ready = threading.Event()
+    resume = threading.Event()
+
+    def pause_import(session: Path, staged: Path) -> None:
+        _verify_session(session, staged)
+        ready.set()
+        assert resume.wait(timeout=10)
+
+    monkeypatch.setattr('baccy.importer._verify_session', pause_import)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        imported = executor.submit(import_recs, [recordings], settings, True, None)
+        try:
+            assert ready.wait(timeout=10)
+            assert not destination.parent.exists()
+            backup = executor.submit(run_backup, settings)
+            assert backup.result(timeout=5).copied == 1
+        finally:
+            resume.set()
+        result = imported.result(timeout=10)
+
+    assert result.failed == 1
+    assert 'import conflict' in (result.results[0].detail or '')
+    assert destination.read_text() == original
 
 
 def test_disk_full_stops_publication(

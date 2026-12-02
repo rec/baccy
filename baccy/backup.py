@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import errno
 import fcntl
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TextIO
 
@@ -78,7 +79,7 @@ def run_backup(
             dry_run=True,
             on_write=on_write,
         )
-    with BackupLock(settings.backup_root):
+    with BackupLock(settings.backup_root, wait=True) as lock:
         if (settings.backup_root / 'rename-progress.json').exists():
             return models.BackupSummary.from_results(
                 [
@@ -97,6 +98,7 @@ def run_backup(
             discovery,
             dry_run=False,
             on_write=on_write,
+            lock=lock,
         )
 
 
@@ -108,6 +110,7 @@ def _run_candidates(
     network: NetworkDiscovery,
     dry_run: bool,
     on_write: Callable[[models.FileResult], None] | None,
+    lock: BackupLock | None = None,
 ) -> models.BackupSummary:
     results: list[models.FileResult] = []
     for source in unavailable:
@@ -128,12 +131,13 @@ def _run_candidates(
                 detail=f'SSH probe of {machine.host} failed: {detail}',
             )
         )
-    candidates = [
-        candidate.model_copy(update={'project': _project_name(candidate)})
-        for source in resolved
-        for candidate in scan(source)
-    ]
-    catalog = Catalog(settings.backup_root)
+    catalog = Catalog(settings.backup_root, lock.staging if lock else None)
+    with catalog.staging():
+        candidates = [
+            candidate.model_copy(update={'project': _project_name(candidate)})
+            for source in resolved
+            for candidate in scan(source)
+        ]
     if not dry_run:
         catalog.compact_if_needed()
     storage_exhausted = False
@@ -249,15 +253,17 @@ def _project_name(candidate: models.Candidate) -> str | None:
 
 
 class BackupLock:
-    def __init__(self, backup_root: Path) -> None:
+    def __init__(self, backup_root: Path, *, wait: bool = False) -> None:
         self.path = backup_root / '.lock'
+        self.wait = wait
         self.file: TextIO | None = None
 
     def __enter__(self) -> BackupLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.file = self.path.open('a')
         try:
-            fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            operation = fcntl.LOCK_EX if self.wait else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(self.file.fileno(), operation)
         except BlockingIOError as error:
             self.file.close()
             self.file = None
@@ -265,6 +271,20 @@ class BackupLock:
                 f'backup root is already locked: {self.path.parent}'
             ) from error
         return self
+
+    @contextmanager
+    def staging(self) -> Generator[None]:
+        assert self.file is not None
+        descriptor = self.file.fileno()
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        try:
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            if (self.path.parent / 'rename-progress.json').exists():
+                raise ValueError(
+                    'a rename is pending; rerun the original rename command'
+                )
 
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
         if file := self.file:

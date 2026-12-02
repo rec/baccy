@@ -38,18 +38,7 @@ def copy_candidate(
             candidate, 'deferred', 'source is still within the stability interval'
         )
 
-    destination = _destination(candidate, backup_root)
-    ensure_destination_parent(backup_root, destination.parent)
-    temporary, digest = _snapshot(source, before, destination.parent)
-    try:
-        if temporary is None:
-            return _result(candidate, 'deferred', digest)
-        return commit_snapshot(
-            candidate, before, temporary, digest, destination, backup_root, catalog
-        )
-    finally:
-        if temporary is not None and temporary.exists():
-            temporary.unlink()
+    return _copy_snapshot(candidate, before, backup_root, catalog)
 
 
 def preview_candidate(
@@ -109,26 +98,37 @@ def _copy_jsonl_candidate(
                 )
     if not _has_complete_final_line(candidate.path, before.st_size):
         return _result(candidate, 'deferred', 'JSONL source has a partial final line')
-    ensure_destination_parent(backup_root, destination.parent)
-    descriptor, name = tempfile.mkstemp(
-        prefix='.baccy-', suffix='.tmp', dir=destination.parent
-    )
-    temporary = Path(name)
+    return _copy_snapshot(candidate, before, backup_root, catalog)
+
+
+def _copy_snapshot(
+    candidate: Candidate,
+    before: os.stat_result,
+    backup_root: Path,
+    catalog: Catalog,
+) -> FileResult:
+    destination = _destination(candidate, backup_root)
+    previous = destination_state(destination)
+    ensure_destination_parent(backup_root, backup_root)
+    temporary = None
     try:
-        snapshot, digest = _snapshot_jsonl(
-            candidate.path,
-            before,
-            descriptor,
-            temporary,
-        )
-        if snapshot is None:
+        with catalog.staging():
+            temporary, digest = _snapshot(candidate.path, before, backup_root)
+        if temporary is None:
             return _result(candidate, 'deferred', digest)
         return commit_snapshot(
-            candidate, before, snapshot, digest, destination, backup_root, catalog
+            candidate,
+            before,
+            temporary,
+            digest,
+            destination,
+            previous,
+            backup_root,
+            catalog,
         )
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _append_jsonl(
@@ -292,15 +292,27 @@ def commit_snapshot(
     temporary: Path,
     digest: str,
     destination: Path,
+    previous: tuple[int, int, int, int] | None,
     backup_root: Path,
     catalog: Catalog,
 ) -> FileResult:
     status = 'copied'
-    if destination.exists():
+    current = destination_state(destination)
+    if current != previous:
+        return _result(candidate, 'deferred', 'destination changed while copying')
+    ensure_destination_parent(backup_root, destination.parent)
+    if current is not None:
         if destination.is_symlink() or not destination.is_file():
             raise OSError(f'destination is not a regular file: {destination}')
-        if sha256(destination) == digest:
-            status = 'unchanged'
+        if current[2] == before.st_size:
+            with catalog.staging():
+                identical = sha256(destination) == digest
+            if destination_state(destination) != current:
+                return _result(
+                    candidate, 'deferred', 'destination changed while copying'
+                )
+            if identical:
+                status = 'unchanged'
     if status == 'copied':
         os.replace(temporary, destination)
     catalog.append(
@@ -316,6 +328,14 @@ def commit_snapshot(
         }
     )
     return _result(candidate, status)
+
+
+def destination_state(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        value = path.lstat()
+    except FileNotFoundError:
+        return None
+    return value.st_dev, value.st_ino, value.st_size, value.st_ctime_ns
 
 
 def _matches_catalog(

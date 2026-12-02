@@ -15,7 +15,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from .catalog import Catalog
-from .copy import commit_snapshot, ensure_destination_parent, sha256
+from .copy import commit_snapshot, destination_state, ensure_destination_parent, sha256
 from .models import Candidate, FileResult, NetworkSource, ResolvedSource
 from .recs_monitor import BackupPaused, RecsMonitor
 
@@ -214,7 +214,8 @@ def _backup_network_source(
     results: list[FileResult] = []
     for root in dict.fromkeys([*source.extra_roots, Path('recs')]):
         try:
-            files.extend(_recs_files(run, source.host, root))
+            with catalog.staging():
+                files.extend(_recs_files(run, source.host, root))
         except OSError as error:
             detail = f'{root}: {error}'
             if not dry_run:
@@ -355,35 +356,38 @@ def _backup_remote_file(
         return _result(candidate, 'unchanged')
     if dry_run:
         return _result(candidate, 'would_copy')
-    ensure_destination_parent(backup_root, destination.parent)
+    previous = destination_state(destination)
+    ensure_destination_parent(backup_root, backup_root)
     descriptor, name = tempfile.mkstemp(
-        prefix='.baccy-', suffix='.tmp', dir=destination.parent
+        prefix='.baccy-', suffix='.tmp', dir=backup_root
     )
     temporary = Path(name)
     try:
-        with os.fdopen(descriptor, 'wb') as output:
+        with catalog.staging(), os.fdopen(descriptor, 'wb') as output:
             result = _ssh(
                 run,
                 source.host,
                 _read_command(file.root / file.relative_path),
                 stdout=output,
             )
-        if result.returncode != 0:
-            raise OSError(result.stderr.decode(errors='replace').strip())
-        if temporary.stat().st_size != file.size:
-            return _result(candidate, 'deferred', 'remote source changed while copying')
-        if _remote_metadata(run, source.host, file.root / file.relative_path) != (
-            file.mtime_ns,
-            file.size,
-        ):
-            return _result(candidate, 'deferred', 'remote source changed while copying')
-        os.utime(temporary, ns=(file.mtime_ns, file.mtime_ns))
+            if result.returncode != 0:
+                raise OSError(result.stderr.decode(errors='replace').strip())
+            output.flush()
+            if temporary.stat().st_size != file.size or _remote_metadata(
+                run, source.host, file.root / file.relative_path
+            ) != (file.mtime_ns, file.size):
+                return _result(
+                    candidate, 'deferred', 'remote source changed while copying'
+                )
+            os.utime(temporary, ns=(file.mtime_ns, file.mtime_ns))
+            digest = sha256(temporary)
         return commit_snapshot(
             candidate,
             temporary.stat(),
             temporary,
-            sha256(temporary),
+            digest,
             destination,
+            previous,
             backup_root,
             catalog,
         )

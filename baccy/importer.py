@@ -2,12 +2,13 @@ import json
 import shutil
 import stat
 import tempfile
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
 from .backup import BackupLock
 from .catalog import Catalog
-from .copy import sha256
+from .copy import ensure_destination_parent, sha256
 from .models import BackupSummary, FileResult, Settings
 
 
@@ -26,10 +27,10 @@ def import_recs(
         return _import_sessions(
             directories, settings.backup_root, copy_directories, project, None
         )
-    with BackupLock(settings.backup_root):
+    with BackupLock(settings.backup_root, wait=True) as lock:
         if (settings.backup_root / 'rename-progress.json').exists():
             raise ValueError('a rename is pending; rerun the original rename command')
-        catalog = Catalog(settings.backup_root)
+        catalog = Catalog(settings.backup_root, lock.staging)
         catalog.compact_if_needed()
         return _import_sessions(
             directories, settings.backup_root, copy_directories, project, catalog
@@ -46,7 +47,9 @@ def _import_sessions(
     results: list[FileResult] = []
     previewed: dict[Path, Path] = {}
     for directory in directories:
-        for session in _sessions(directory):
+        with catalog.staging() if catalog is not None else nullcontext():
+            sessions = _sessions(directory)
+        for session in sessions:
             project_name = (
                 project
                 or _project_name(session)
@@ -66,38 +69,14 @@ def _import_sessions(
             existing = previewed.get(destination, destination)
             detail = None
             if existing.is_symlink() or existing.exists():
-                try:
-                    identical = _same_session(session, existing)
-                except OSError as error:
-                    status = 'failed'
-                    detail = f'could not compare existing session: {error}'
-                else:
-                    status = 'unchanged' if identical else 'failed'
-                    if not identical:
-                        detail = f'import conflict: session differs from {session}'
+                status, detail = _compare_session(session, existing)
             elif catalog is None:
                 status = 'would_copy'
                 previewed[destination] = session
             else:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(
-                    prefix='.baccy-import-', dir=destination.parent
-                ) as temporary_directory:
-                    staged = Path(temporary_directory) / session.name
-                    shutil.copytree(session, staged, symlinks=not copy_directories)
-                    _verify_session(session, staged)
-                    staged.replace(destination)
-                catalog.append(
-                    {
-                        'operation': 'import',
-                        'source': str(session),
-                        'relative_path': relative.as_posix(),
-                        'result': 'copied',
-                    }
+                status, detail = _stage_session(
+                    session, destination, backup_root, catalog, copy_directories
                 )
-                if not copy_directories:
-                    shutil.rmtree(session)
-                status = 'copied'
             results.append(
                 FileResult(
                     source=project_name,
@@ -107,6 +86,48 @@ def _import_sessions(
                 )
             )
     return BackupSummary.from_results(results)
+
+
+def _stage_session(
+    session: Path,
+    destination: Path,
+    backup_root: Path,
+    catalog: Catalog,
+    copy_directories: bool,
+) -> tuple[str, str | None]:
+    ensure_destination_parent(backup_root, backup_root)
+    with tempfile.TemporaryDirectory(
+        prefix='.baccy-import-', dir=backup_root
+    ) as temporary_directory:
+        staged = Path(temporary_directory) / session.name
+        with catalog.staging():
+            shutil.copytree(session, staged, symlinks=not copy_directories)
+            _verify_session(session, staged)
+        if destination.is_symlink() or destination.exists():
+            return _compare_session(session, destination)
+        ensure_destination_parent(backup_root, destination.parent)
+        staged.replace(destination)
+    catalog.append(
+        {
+            'operation': 'import',
+            'source': str(session),
+            'relative_path': destination.relative_to(backup_root).as_posix(),
+            'result': 'copied',
+        }
+    )
+    if not copy_directories:
+        shutil.rmtree(session)
+    return 'copied', None
+
+
+def _compare_session(source: Path, destination: Path) -> tuple[str, str | None]:
+    try:
+        identical = _same_session(source, destination)
+    except OSError as error:
+        return 'failed', f'could not compare existing session: {error}'
+    if identical:
+        return 'unchanged', None
+    return 'failed', f'import conflict: session differs from {source}'
 
 
 def _same_session(source: Path, destination: Path) -> bool:

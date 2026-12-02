@@ -3,6 +3,8 @@ import logging
 import os
 import tempfile
 import time
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 _LOGGER = logging.getLogger(__name__)
@@ -10,10 +12,15 @@ _COMPACT_AFTER = 10_000
 
 
 class Catalog:
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        staging: Callable[[], AbstractContextManager[None]] | None = None,
+    ) -> None:
         self.path = root / 'events.jsonl'
         self.snapshot_path = root / 'catalog.json'
         self.previous_path = root / 'events.previous.jsonl'
+        self._staging = staging
         self._event_count = 0
         self._latest, self._deferred, self._targets = self._load_state()
 
@@ -39,6 +46,31 @@ class Catalog:
     def compact_if_needed(self) -> None:
         if self._event_count >= _COMPACT_AFTER:
             self._compact()
+
+    @contextmanager
+    def staging(self) -> Generator[None]:
+        if self._staging is None:
+            yield
+            return
+        before = self._revision()
+        try:
+            with self._staging():
+                yield
+        finally:
+            if self._revision() != before:
+                self._event_count = 0
+                self._latest, self._deferred, self._targets = self._load_state()
+
+    def _revision(self) -> list[tuple[int, int, int] | None]:
+        revision: list[tuple[int, int, int] | None] = []
+        for path in (self.snapshot_path, self.path):
+            try:
+                state = path.stat()
+            except FileNotFoundError:
+                revision.append(None)
+            else:
+                revision.append((state.st_ino, state.st_size, state.st_mtime_ns))
+        return revision
 
     def _apply(self, event: dict[str, object]) -> None:
         source = event.get('source')
