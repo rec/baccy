@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from baccy.backup import BackupLock, run_backup
+from baccy.catalog import Catalog
 from baccy.models import PathSource, Settings
 
 
@@ -78,6 +79,41 @@ def test_backup_copies_project_sessions_to_the_canonical_project_directory(
         destination / 'audio' / 'concert' / 'session' / 'recording.toml'
     ).read_text() == ('format = "recs"\n')
     assert not (destination / 'photo' / 'source' / 'concert').exists()
+
+
+@pytest.mark.parametrize('name', ['photo.jpg', 'events.jsonl'])
+@pytest.mark.parametrize('shift_seconds', [-3600, 3600])
+def test_backup_skips_hashing_verified_files_after_timestamp_shift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, shift_seconds: int
+) -> None:
+    source = tmp_path / 'source'
+    source.mkdir()
+    path = source / name
+    path.write_bytes(b'unchanged content\n')
+    old = time.time_ns() - 7_200_000_000_000
+    os.utime(path, ns=(old, old))
+    destination = tmp_path / 'backup'
+    settings = _settings(source, destination)
+    run_backup(settings)
+    backup = destination / 'photo' / 'source' / name
+    original = backup.stat()
+    shifted = path.stat().st_mtime_ns + shift_seconds * 1_000_000_000
+    os.utime(path, ns=(shifted, shifted))
+
+    verified = run_backup(settings)
+
+    assert verified.unchanged == 1
+    assert backup.stat().st_mtime_ns == original.st_mtime_ns
+    record = Catalog(destination).latest('source', Path(name))
+    assert record is not None
+    assert record['mtime_ns'] == path.stat().st_mtime_ns
+
+    def forbid_hash(path: Path) -> str:
+        pytest.fail('verified unchanged files must not be hashed again')
+
+    monkeypatch.setattr('baccy.copy.sha256', forbid_hash)
+
+    assert run_backup(settings).unchanged == 1
 
 
 def test_backup_defers_recent_ordinary_files(tmp_path: Path) -> None:

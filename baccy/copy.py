@@ -295,12 +295,14 @@ def commit_snapshot(
     backup_root: Path,
     catalog: Catalog,
 ) -> FileResult:
+    status = 'copied'
     if destination.exists():
         if destination.is_symlink() or not destination.is_file():
             raise OSError(f'destination is not a regular file: {destination}')
         if sha256(destination) == digest:
-            return _result(candidate, 'unchanged')
-    os.replace(temporary, destination)
+            status = 'unchanged'
+    if status == 'copied':
+        os.replace(temporary, destination)
     catalog.append(
         {
             'source': candidate.source.source.name,
@@ -310,10 +312,10 @@ def commit_snapshot(
             'sha256': digest,
             'destination': destination.relative_to(backup_root).as_posix(),
             'copied_at_ns': time.time_ns(),
-            'result': 'copied',
+            'result': status,
         }
     )
-    return _result(candidate, 'copied')
+    return _result(candidate, status)
 
 
 def _matches_catalog(
