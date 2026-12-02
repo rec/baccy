@@ -192,9 +192,8 @@ def _run_candidates(
                 settings.backup_root,
                 catalog,
                 dry_run,
-                network.run,
-                settings.backup_running_recs,
-                network.stopping,
+                recording_tracks_allowed=settings.recording_tracks_allowed,
+                stop=network.stopping,
             )
         )
     for result in network_results:

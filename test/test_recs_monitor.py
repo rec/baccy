@@ -12,14 +12,22 @@ from baccy.recs_monitor import BackupPaused, RecsMonitor
 
 
 @pytest.mark.parametrize(
-    'transition', [b'true', b'null', b'true}\n{"listening":false', b'broken']
+    'transition',
+    [
+        b'5',
+        b'null',
+        b'5}\n{"recording_tracks_count":4',
+        b'broken',
+        b'true',
+        b'-1',
+    ],
 )
 def test_busy_or_unknown_transition_abandons_transfer(
     transition: bytes, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     reader, writer = os.pipe()
     stream = os.fdopen(reader, 'rb')
-    os.write(writer, b'{"listening":false}\n')
+    os.write(writer, b'{"recording_tracks_count":4}\n')
     processes: list[object] = []
 
     class Process:
@@ -30,7 +38,7 @@ def test_busy_or_unknown_transition_abandons_transfer(
             processes.append(self)
             if self.stdout is None:
                 kwargs['stdout'].write(b'partial')
-                os.write(writer, b'{"listening":' + transition + b'}\n')
+                os.write(writer, b'{"recording_tracks_count":' + transition + b'}\n')
 
         def poll(self) -> int | None:
             return self.returncode
@@ -42,7 +50,7 @@ def test_busy_or_unknown_transition_abandons_transfer(
 
     monkeypatch.setattr(recs_monitor.subprocess, 'Popen', Process)
     try:
-        with RecsMonitor(['state'], threading.Event()) as monitor:
+        with RecsMonitor(['state'], threading.Event(), 4) as monitor:
             with (tmp_path / 'partial').open('wb') as output:
                 with pytest.raises(BackupPaused):
                     monitor.run(['copy'], check=False, timeout=10, stdout=output)
@@ -56,7 +64,7 @@ def test_shutdown_or_closed_state_stream_blocks_backup(
 ) -> None:
     stop = threading.Event()
     stop.set()
-    monitor = RecsMonitor(['state'], stop)
+    monitor = RecsMonitor(['state'], stop, 4)
     with pytest.raises(BackupPaused, match='stopped'):
         monitor.poll()
     stop.clear()
@@ -73,7 +81,7 @@ def test_remote_reader_finishes_or_is_cancelled_via_stdin_eof(
 ) -> None:
     reader, writer = os.pipe()
     stream = os.fdopen(reader, 'rb')
-    os.write(writer, b'{"listening":false}\n')
+    os.write(writer, b'{"recording_tracks_count":0}\n')
     popen = subprocess.Popen
     children: list[subprocess.Popen[bytes]] = []
 
@@ -93,12 +101,14 @@ def test_remote_reader_finishes_or_is_cancelled_via_stdin_eof(
         child = popen(['sh', '-c', command[-1]], **kwargs)
         children.append(child)
         if cancel:
-            os.write(writer, b'{"listening":true}\n')
+            os.write(writer, b'{"recording_tracks_count":5}\n')
+        else:
+            os.write(writer, b'{"recording_tracks_count":4}\n')
         return child
 
     monkeypatch.setattr(recs_monitor.subprocess, 'Popen', spawn)
     try:
-        with RecsMonitor(['state'], threading.Event()) as monitor:
+        with RecsMonitor(['state'], threading.Event(), 4) as monitor:
             with (tmp_path / 'output').open('wb') as output:
                 if cancel:
                     with pytest.raises(BackupPaused):
@@ -138,12 +148,18 @@ def test_cancelled_network_copy_keeps_completed_files_and_retries_partial(
     copies = 0
 
     class Monitor:
-        def __init__(self, command: list[str], stop: threading.Event) -> None:
-            pass
+        def __init__(
+            self,
+            command: list[str],
+            stop: threading.Event,
+            recording_tracks_allowed: int,
+        ) -> None:
+            assert command[-1] == 'exec recs watch --recording-tracks-count'
+            assert recording_tracks_allowed == 2
 
         def __enter__(self) -> object:
             if busy:
-                raise BackupPaused('listening')
+                raise BackupPaused('above track limit')
             return self
 
         def __exit__(self, *args: object) -> None:
@@ -162,22 +178,31 @@ def test_cancelled_network_copy_keeps_completed_files_and_retries_partial(
                 output: BinaryIO = kwargs['stdout']
                 output.write(b'data')
                 if interrupt and copies == 2:
-                    raise BackupPaused('listening started')
+                    raise BackupPaused('track limit exceeded')
                 return subprocess.CompletedProcess(command, 0, b'', b'')
             return subprocess.CompletedProcess(command, 0, b'1 4', b'')
 
     monkeypatch.setattr('baccy.network.RecsMonitor', Monitor)
     root = tmp_path / 'backup'
     catalog = Catalog(root)
-    assert backup_network_source(source, root, catalog, False)[0].status == 'deferred'
+    assert (
+        backup_network_source(source, root, catalog, False, recording_tracks_allowed=2)[
+            0
+        ].status
+        == 'deferred'
+    )
     assert copies == 0
     busy = False
-    results = backup_network_source(source, root, catalog, False)
+    results = backup_network_source(
+        source, root, catalog, False, recording_tracks_allowed=2
+    )
     assert [r.status for r in results] == ['copied', 'deferred']
     assert (root / 'audio/p/a.txt').read_bytes() == b'data'
     assert not (root / 'audio/p/b.txt').exists()
     assert not list(root.rglob('.baccy-*.tmp'))
     interrupt = False
-    results = backup_network_source(source, root, catalog, False)
+    results = backup_network_source(
+        source, root, catalog, False, recording_tracks_allowed=2
+    )
     assert [r.status for r in results] == ['unchanged', 'copied']
     assert copies == 3

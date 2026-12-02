@@ -177,12 +177,10 @@ def backup_network_source(
     backup_root: Path,
     catalog: Catalog,
     dry_run: bool,
-    run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
-    backup_running_recs: bool = False,
+    *,
+    recording_tracks_allowed: int,
     stop: threading.Event | None = None,
 ) -> list[FileResult]:
-    if backup_running_recs:
-        return _backup_network_source(source, backup_root, catalog, dry_run, run)
     try:
         with RecsMonitor(
             [
@@ -193,9 +191,10 @@ def backup_network_source(
                 '-o',
                 'ServerAliveCountMax=2',
                 source.host,
-                'exec recs watch --listening',
+                'exec recs watch --recording-tracks-count',
             ],
             threading.Event() if stop is None else stop,
+            recording_tracks_allowed,
         ) as monitor:
             return _backup_network_source(
                 source, backup_root, catalog, dry_run, monitor.run

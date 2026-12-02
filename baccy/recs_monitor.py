@@ -18,11 +18,14 @@ class BackupPaused(RuntimeError):
 
 
 class RecsMonitor:
-    def __init__(self, command: list[str], stop: threading.Event) -> None:
+    def __init__(
+        self, command: list[str], stop: threading.Event, recording_tracks_allowed: int
+    ) -> None:
         self.command = command
         self.stop = stop
-        self.listening: bool | None = None
-        self.cancelled = False
+        self.recording_tracks_allowed = recording_tracks_allowed
+        self.recording_tracks_count: int | None = None
+        self.pause_reason: str | None = None
         self.updated = time.monotonic()
         self.buffer = b''
         self.selector = selectors.DefaultSelector()
@@ -39,7 +42,11 @@ class RecsMonitor:
             assert self.process.stdout is not None
             self.selector.register(self.process.stdout, selectors.EVENT_READ)
             deadline = time.monotonic() + 10
-            while self.listening is None and time.monotonic() < deadline:
+            while (
+                self.recording_tracks_count is None
+                and self.pause_reason is None
+                and time.monotonic() < deadline
+            ):
                 self.poll(0.1)
             self.check()
             return self
@@ -68,27 +75,32 @@ class RecsMonitor:
                     value = json.loads(line)
                 except ValueError as error:
                     raise BackupPaused('invalid recs state stream') from error
-                if (
-                    not isinstance(value, dict)
-                    or 'listening' not in value
-                    or (
-                        value['listening'] is not None
-                        and type(value['listening']) is not bool
-                    )
-                ):
+                if not isinstance(value, dict) or 'recording_tracks_count' not in value:
                     raise BackupPaused('invalid recs state stream')
-                self.listening = value['listening']
+                count = value['recording_tracks_count']
+                if count is not None and (type(count) is not int or count < 0):
+                    raise BackupPaused('invalid recs state stream')
+                self.recording_tracks_count = count
                 self.updated = time.monotonic()
                 # Never erase an intervening busy/unknown transition when several
                 # messages arrive together before the transfer checks its state.
-                self.cancelled |= self.listening is not False
+                if self.pause_reason is None:
+                    if count is None:
+                        self.pause_reason = 'recs recording track count is unknown'
+                    elif count > self.recording_tracks_allowed:
+                        self.pause_reason = (
+                            f'recs is recording {count} tracks '
+                            f'(limit {self.recording_tracks_allowed})'
+                        )
         if time.monotonic() - self.updated > 10:
             raise BackupPaused('recs state connection is unresponsive')
 
     def check(self) -> None:
         self.poll()
-        if self.cancelled or self.listening is not False:
-            raise BackupPaused('recs is listening or its state is unknown')
+        if self.pause_reason is not None:
+            raise BackupPaused(self.pause_reason)
+        if self.recording_tracks_count is None:
+            raise BackupPaused('recs recording track count is unknown')
 
     def run(
         self,

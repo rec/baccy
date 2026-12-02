@@ -221,7 +221,7 @@ class Settings(BaseModel, frozen=True):
     sources: list[Source] = Field(default_factory=list)
     network_paths: dict[str, list[Path]] = Field(default_factory=dict)
     discover_removable: bool = True
-    backup_running_recs: bool = False
+    recording_tracks_allowed: int = Field(default=4, ge=0)
     poll_seconds: float = Field(default=60.0, gt=0)
     stability_seconds: float = Field(default=60.0, ge=0)
     s3_max_bandwidth: int = Field(default=1_000_000, gt=0)

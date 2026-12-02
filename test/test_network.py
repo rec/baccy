@@ -1,6 +1,7 @@
 import base64
 import logging
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from threading import Barrier, Event
 from typing import BinaryIO, cast
@@ -10,6 +11,31 @@ import pytest
 from baccy.backup import run_backup
 from baccy.models import Settings
 from baccy.network import NetworkDiscovery, NetworkRecsSource
+
+
+@pytest.fixture
+def monitored_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[Callable[..., subprocess.CompletedProcess[bytes]]], NetworkDiscovery]:
+    def configure(
+        run: Callable[..., subprocess.CompletedProcess[bytes]],
+    ) -> NetworkDiscovery:
+        class Monitor:
+            def __init__(
+                self, command: list[str], stop: Event, recording_tracks_allowed: int
+            ) -> None:
+                self.run = run
+
+            def __enter__(self) -> 'Monitor':
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+        monkeypatch.setattr('baccy.network.RecsMonitor', Monitor)
+        return NetworkDiscovery(run)
+
+    return configure
 
 
 def test_network_discovery_tries_each_new_node_once(tmp_path: Path) -> None:
@@ -184,7 +210,9 @@ def test_network_discovery_reports_disappeared_source() -> None:
     ]
 
 
-def test_network_recs_dry_run_does_not_write(tmp_path: Path) -> None:
+def test_network_recs_dry_run_does_not_write(
+    tmp_path: Path, monitored_network: Callable[..., NetworkDiscovery]
+) -> None:
     listings: list[str] = []
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -205,11 +233,9 @@ def test_network_recs_dry_run_does_not_write(tmp_path: Path) -> None:
 
     destination = tmp_path / 'backup'
     result = run_backup(
-        Settings(
-            backup_root=destination, discover_removable=False, backup_running_recs=True
-        ),
+        Settings(backup_root=destination, discover_removable=False),
         dry_run=True,
-        network=NetworkDiscovery(run),
+        network=monitored_network(run),
     )
 
     assert result.discovered == 1
@@ -219,7 +245,9 @@ def test_network_recs_dry_run_does_not_write(tmp_path: Path) -> None:
     assert 'stat -c %Y "$path" 2>/dev/null || stat -f %m "$path"' in listings[0]
 
 
-def test_network_recs_backup_skips_unchanged_files(tmp_path: Path) -> None:
+def test_network_recs_backup_skips_unchanged_files(
+    tmp_path: Path, monitored_network: Callable[..., NetworkDiscovery]
+) -> None:
     metadata_commands: list[str] = []
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -245,10 +273,8 @@ def test_network_recs_backup_skips_unchanged_files(tmp_path: Path) -> None:
         return subprocess.CompletedProcess(command, 0, b'', b'')
 
     destination = tmp_path / 'backup'
-    settings = Settings(
-        backup_root=destination, discover_removable=False, backup_running_recs=True
-    )
-    network = NetworkDiscovery(run)
+    settings = Settings(backup_root=destination, discover_removable=False)
+    network = monitored_network(run)
 
     first = run_backup(settings, network=network)
     second = run_backup(settings, network=network)
@@ -267,7 +293,7 @@ def test_network_recs_backup_skips_unchanged_files(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize('collision', [False, True])
 def test_network_backup_reads_extra_roots_without_overwriting_collisions(
-    tmp_path: Path, collision: bool
+    tmp_path: Path, collision: bool, monitored_network: Callable[..., NetworkDiscovery]
 ) -> None:
     reads: list[str] = []
     root = Path('/mnt/recordings with spaces/recs')
@@ -294,10 +320,9 @@ def test_network_backup_reads_extra_roots_without_overwriting_collisions(
     settings = Settings(
         backup_root=tmp_path / 'backup',
         discover_removable=False,
-        backup_running_recs=True,
         network_paths={'aa:bb:cc:dd:ee:ff': [root]},
     )
-    network = NetworkDiscovery(run)
+    network = monitored_network(run)
     first = run_backup(settings, network=network)
 
     if collision:
@@ -312,7 +337,9 @@ def test_network_backup_reads_extra_roots_without_overwriting_collisions(
         assert run_backup(settings, network=network).unchanged == 2
 
 
-def test_network_copy_defers_same_size_remote_change(tmp_path: Path) -> None:
+def test_network_copy_defers_same_size_remote_change(
+    tmp_path: Path, monitored_network: Callable[..., NetworkDiscovery]
+) -> None:
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         if command[0] == 'arp':
             return subprocess.CompletedProcess(
@@ -332,10 +359,8 @@ def test_network_copy_defers_same_size_remote_change(tmp_path: Path) -> None:
 
     backup = tmp_path / 'backup'
     result = run_backup(
-        Settings(
-            backup_root=backup, discover_removable=False, backup_running_recs=True
-        ),
-        network=NetworkDiscovery(run),
+        Settings(backup_root=backup, discover_removable=False),
+        network=monitored_network(run),
     )
 
     assert result.deferred == 1
@@ -439,7 +464,9 @@ def test_network_recs_backup_is_available_for_project_upload(
         def discover(self) -> list[NetworkRecsSource]:
             return [source]
 
-    monkeypatch.setattr('baccy.backup.backup_network_source', lambda *args: [])
+    monkeypatch.setattr(
+        'baccy.backup.backup_network_source', lambda *args, **kwargs: []
+    )
     monkeypatch.setattr('baccy.upload._upload', upload)
     result = run_backup(
         Settings(

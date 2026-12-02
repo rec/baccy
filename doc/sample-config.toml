@@ -1,7 +1,7 @@
 backup_root = "/home/sample/baccy"
 sources = []
 discover_removable = true
-backup_running_recs = false
+recording_tracks_allowed = 4
 poll_seconds = 60.0
 stability_seconds = 60.0
 s3_max_bandwidth = 1000000
