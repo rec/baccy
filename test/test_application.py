@@ -110,8 +110,9 @@ def test_install_service_release_builds_isolated_wheels(
     assert '--no-sources' in commands[-1]
 
 
+@pytest.mark.parametrize('manual', [False, True])
 def test_failed_replacement_restores_previous_service(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual: bool
 ) -> None:
     application = Application(home=tmp_path, platform=models.Platform.macos)
     old_executable = tmp_path / 'old' / 'venv' / 'bin' / 'python'
@@ -122,6 +123,7 @@ def test_failed_replacement_restores_previous_service(
     application.paths.metadata.parent.mkdir(parents=True)
     application.paths.metadata.write_text(previous.model_dump_json())
     calls: list[str] = []
+    install_modes: list[bool] = []
 
     class Controller:
         def status(self) -> models.StatusResult:
@@ -130,18 +132,22 @@ def test_failed_replacement_restores_previous_service(
         def stop(self) -> None:
             calls.append('stop')
 
-        def install(self, metadata: models.DaemonMetadata) -> None:
+        def install(
+            self, metadata: models.DaemonMetadata, *, manual: bool = False
+        ) -> None:
             calls.append(str(metadata.executable))
+            install_modes.append(manual)
 
     monkeypatch.setattr(
         'baccy.application._install_service_release', lambda home: new_executable
     )
     monkeypatch.setattr(Application, 'service_controller', lambda self: Controller())
 
-    application.install_service(['--config', 'new.toml', 'watch'])
+    application.install_service(['--config', 'new.toml', 'watch'], manual=manual)
     application.rollback_service()
 
     assert calls == ['stop', str(new_executable), 'stop', str(old_executable)]
+    assert install_modes == [manual, False]
 
 
 def test_release_pruning_retains_current_and_previous(

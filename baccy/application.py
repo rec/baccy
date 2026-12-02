@@ -59,7 +59,7 @@ class Application(Reccy):
             .model_copy(update={'executable': executable})
         )
 
-    def install_service(self, daemon_argv: list[str]) -> None:
+    def install_service(self, daemon_argv: list[str], *, manual: bool = False) -> None:
         executable = _install_service_release(self.paths.home)
         controller = self.service_controller()
         if self.paths.metadata.exists():
@@ -72,7 +72,9 @@ class Application(Reccy):
         if was_running:
             controller.stop()
         try:
-            controller.install(self.service_metadata(daemon_argv, executable))
+            controller.install(
+                self.service_metadata(daemon_argv, executable), manual=manual
+            )
         except (
             OSError,
             ValueError,
