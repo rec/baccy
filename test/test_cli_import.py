@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from pytest import CaptureFixture, MonkeyPatch
 
 from baccy.cli import main
@@ -21,7 +22,7 @@ def test_import_command_moves_project_sessions_from_their_header(
     assert main(['--config', str(config), 'import', str(source)]) == 0
 
     destination = backup / 'audio' / 'concert' / '2026' / '09' / '24' / '20-00-00'
-    assert capsys.readouterr().out == 'audio/concert/2026/09/24/20-00-00\n'
+    assert capsys.readouterr().out == 'copied: audio/concert/2026/09/24/20-00-00\n'
     assert (destination / 'session-record.jsonl').exists()
     assert not session.exists()
 
@@ -110,6 +111,47 @@ def test_global_dry_run_previews_import_without_writing(
 
     assert main(['--dry-run', '--config', str(config), 'import', str(source)]) == 0
 
-    assert capsys.readouterr().out == 'audio/concert/2026/09/24/20-00-00\n'
+    assert capsys.readouterr().out == 'would_copy: audio/concert/2026/09/24/20-00-00\n'
     assert session.exists()
     assert not backup.exists()
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_import_reports_existing_sessions_and_continues(
+    tmp_path: Path, capsys: CaptureFixture[str], dry_run: bool
+) -> None:
+    source = tmp_path / 'pi-recordings'
+    backup = tmp_path / 'backup'
+    config = tmp_path / 'baccy.toml'
+    config.write_text(f'backup_root = "{backup}"\nverbose = false\n')
+    project = Path('-default-/2026/11/28')
+    identical, conflicting, missing = (
+        project / name for name in ('10-00-00', '11-00-00', '12-00-00')
+    )
+    for relative in (identical, conflicting, missing):
+        session = source / relative
+        session.mkdir(parents=True)
+        (session / 'session-record.jsonl').write_text('{"type":"header"}\n')
+        (session / '.note').write_text('original')
+    for relative, content in ((identical, 'original'), (conflicting, 'modified')):
+        session = backup / 'audio' / relative
+        session.mkdir(parents=True)
+        (session / 'session-record.jsonl').write_text('{"type":"header"}\n')
+        (session / '.note').write_text(content)
+    (backup / 'audio' / identical / '.DS_Store').write_bytes(b'Finder metadata')
+
+    flags = ['--dry-run'] if dry_run else []
+    assert main([*flags, '--config', str(config), 'import', str(source)]) == 1
+
+    status = 'would_copy' if dry_run else 'copied'
+    assert capsys.readouterr().out.splitlines() == [
+        f'unchanged: audio/{identical}',
+        f'failed: audio/{conflicting} '
+        f'(import conflict: session differs from {source / conflicting})',
+        f'{status}: audio/{missing}',
+    ]
+    assert (source / identical / '.note').read_text() == 'original'
+    assert (source / conflicting / '.note').read_text() == 'original'
+    assert (backup / 'audio' / conflicting / '.note').read_text() == 'modified'
+    assert (source / missing).exists() is dry_run
+    assert (backup / 'audio' / missing).exists() is not dry_run

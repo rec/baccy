@@ -204,6 +204,12 @@ session header's `project_name` first; `--project NAME` overrides it. For a
 project directory whose session headers omit the project, its directory name is
 used. An individual session without a header project requires `--project`.
 
+Pass the top-level folder to import all sessions beneath it. Matching sessions
+are skipped. If an existing session has different contents, baccy reports a
+conflict and continues importing missing sessions. The command exits with
+status 1 if it found conflicts. Use `baccy --dry-run import PATH` to see which
+sessions would import, be skipped, or conflict.
+
 For a project directory, the existing `YEAR/MONTH/DAY/TIMESTAMP` layout is
 preserved. For an individual session, baccy derives `YEAR/MONTH/DAY` from the
 session's `started_at` header and keeps its timestamp directory name. Import

@@ -230,7 +230,7 @@ def _import(command: ImportCommand, config: Path, dry_run: bool) -> int:
     except (OSError, RuntimeError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
-    _print_summary(summary, settings.verbose)
+    _print_summary(summary, verbose=True, show_status=True)
     return _summary_exit_code(summary)
 
 
@@ -377,7 +377,9 @@ def _daemon_config() -> Path:
     raise ValueError(f'baccy daemon configuration is missing: {path}')
 
 
-def _print_summary(summary: BackupSummary, verbose: bool = False) -> None:
+def _print_summary(
+    summary: BackupSummary, verbose: bool = False, *, show_status: bool = False
+) -> None:
     value = _visible_summary(summary, verbose)
     lines = []
     for result in value.results:
@@ -388,7 +390,12 @@ def _print_summary(summary: BackupSummary, verbose: bool = False) -> None:
             if result.relative_path is not None
             else result.source
         )
-        if result.status in {'failed', 'deferred', 'unavailable', 'diagnostic'}:
+        if show_status or result.status in {
+            'failed',
+            'deferred',
+            'unavailable',
+            'diagnostic',
+        }:
             detail = f' ({result.detail})' if result.detail else ''
             lines.append(f'{result.status}: {path}{detail}')
         elif result.relative_path is not None:

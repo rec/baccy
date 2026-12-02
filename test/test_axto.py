@@ -33,7 +33,9 @@ def test_axto_config_dry_run_imports_recs_results_layout(
     settings = load(config)
     assert settings.uploads[0].destination == 's3:axto'
     assert settings.backup_root == tmp_path / 'baccy'
-    assert paths == (FIXTURES / 'imports.txt').read_text().splitlines()
+    assert paths == [
+        f'would_copy: {p}' for p in (FIXTURES / 'imports.txt').read_text().splitlines()
+    ]
     assert not (settings.backup_root / 'events.jsonl').exists()
 
 

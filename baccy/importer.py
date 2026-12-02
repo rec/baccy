@@ -1,11 +1,13 @@
 import json
 import shutil
+import stat
 import tempfile
 from datetime import datetime
 from pathlib import Path
 
 from .backup import BackupLock
 from .catalog import Catalog
+from .copy import sha256
 from .models import BackupSummary, FileResult, Settings
 
 
@@ -21,69 +23,28 @@ def import_recs(
     ):
         raise ValueError('project must be a single path component')
     if dry_run:
-        return _preview_import(directories, settings, project)
-    imported: list[FileResult] = []
+        return _import_sessions(
+            directories, settings.backup_root, copy_directories, project, None
+        )
     with BackupLock(settings.backup_root):
         if (settings.backup_root / 'rename-progress.json').exists():
             raise ValueError('a rename is pending; rerun the original rename command')
         catalog = Catalog(settings.backup_root)
         catalog.compact_if_needed()
-        for directory in directories:
-            for session in _sessions(directory):
-                project_name = (
-                    project
-                    or _project_name(session)
-                    or _directory_project(directory, session)
-                )
-                if project_name is None:
-                    raise ValueError(
-                        f'cannot determine the project for session: {session}; '
-                        'use --project'
-                    )
-                destination = (
-                    settings.backup_root
-                    / 'audio'
-                    / project_name
-                    / _session_relative(directory, session, project_name)
-                )
-                if destination.exists() or destination.is_symlink():
-                    raise FileExistsError(
-                        f'import destination already exists: {destination}'
-                    )
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(
-                    prefix='.baccy-import-', dir=destination.parent
-                ) as temporary_directory:
-                    staged = Path(temporary_directory) / session.name
-                    shutil.copytree(session, staged, symlinks=not copy_directories)
-                    _verify_session(session, staged)
-                    staged.replace(destination)
-                catalog.append(
-                    {
-                        'operation': 'import',
-                        'source': str(session),
-                        'relative_path': destination.relative_to(
-                            settings.backup_root
-                        ).as_posix(),
-                        'result': 'copied',
-                    }
-                )
-                if not copy_directories:
-                    shutil.rmtree(session)
-                imported.append(
-                    FileResult(
-                        source=project_name,
-                        relative_path=destination.relative_to(settings.backup_root),
-                        status='copied',
-                    )
-                )
-    return BackupSummary.from_results(imported)
+        return _import_sessions(
+            directories, settings.backup_root, copy_directories, project, catalog
+        )
 
 
-def _preview_import(
-    directories: list[Path], settings: Settings, project: str | None
+def _import_sessions(
+    directories: list[Path],
+    backup_root: Path,
+    copy_directories: bool,
+    project: str | None,
+    catalog: Catalog | None,
 ) -> BackupSummary:
     results: list[FileResult] = []
+    previewed: dict[Path, Path] = {}
     for directory in directories:
         for session in _sessions(directory):
             project_name = (
@@ -96,24 +57,81 @@ def _preview_import(
                     f'cannot determine the project for session: {session}; '
                     'use --project'
                 )
-            destination = (
-                settings.backup_root
-                / 'audio'
+            relative = (
+                Path('audio')
                 / project_name
                 / _session_relative(directory, session, project_name)
             )
-            if destination.exists() or destination.is_symlink():
-                raise FileExistsError(
-                    f'import destination already exists: {destination}'
+            destination = backup_root / relative
+            existing = previewed.get(destination, destination)
+            detail = None
+            if existing.is_symlink() or existing.exists():
+                try:
+                    identical = _same_session(session, existing)
+                except OSError as error:
+                    status = 'failed'
+                    detail = f'could not compare existing session: {error}'
+                else:
+                    status = 'unchanged' if identical else 'failed'
+                    if not identical:
+                        detail = f'import conflict: session differs from {session}'
+            elif catalog is None:
+                status = 'would_copy'
+                previewed[destination] = session
+            else:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(
+                    prefix='.baccy-import-', dir=destination.parent
+                ) as temporary_directory:
+                    staged = Path(temporary_directory) / session.name
+                    shutil.copytree(session, staged, symlinks=not copy_directories)
+                    _verify_session(session, staged)
+                    staged.replace(destination)
+                catalog.append(
+                    {
+                        'operation': 'import',
+                        'source': str(session),
+                        'relative_path': relative.as_posix(),
+                        'result': 'copied',
+                    }
                 )
+                if not copy_directories:
+                    shutil.rmtree(session)
+                status = 'copied'
             results.append(
                 FileResult(
                     source=project_name,
-                    relative_path=destination.relative_to(settings.backup_root),
-                    status='would_copy',
+                    relative_path=relative,
+                    status=status,
+                    detail=detail,
                 )
             )
     return BackupSummary.from_results(results)
+
+
+def _same_session(source: Path, destination: Path) -> bool:
+    if destination.is_symlink() or not destination.is_dir():
+        return False
+    sources = {p.name: p for p in source.iterdir() if p.name != '.DS_Store'}
+    destinations = {p.name: p for p in destination.iterdir() if p.name != '.DS_Store'}
+    if sources.keys() != destinations.keys():
+        return False
+    for name, path in sources.items():
+        other = destinations[name]
+        first = path.lstat()
+        second = other.lstat()
+        kind = stat.S_IFMT(first.st_mode)
+        if kind != stat.S_IFMT(second.st_mode):
+            return False
+        if kind == stat.S_IFLNK:
+            if path.readlink() != other.readlink():
+                return False
+        elif kind == stat.S_IFREG:
+            if first.st_size != second.st_size or sha256(path) != sha256(other):
+                return False
+        elif kind != stat.S_IFDIR or not _same_session(path, other):
+            return False
+    return True
 
 
 def _sessions(directory: Path) -> list[Path]:
