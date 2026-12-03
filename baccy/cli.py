@@ -219,6 +219,10 @@ def _watch(command: WatchCommand, config: Path, dry_run: bool) -> int:
 
 def _import(command: ImportCommand, config: Path, dry_run: bool) -> int:
     settings = load_or_default(config)
+
+    def progress(message: str) -> None:
+        print(f'import {message}', file=sys.stderr, flush=True)
+
     try:
         summary = import_recs(
             command.directories,
@@ -226,6 +230,7 @@ def _import(command: ImportCommand, config: Path, dry_run: bool) -> int:
             command.copy_directories,
             command.project,
             dry_run,
+            on_progress=progress,
         )
     except (OSError, RuntimeError, ValueError) as error:
         print(error, file=sys.stderr)

@@ -1,4 +1,5 @@
 from pathlib import Path
+from shutil import copy2
 
 import pytest
 from pytest import CaptureFixture, MonkeyPatch
@@ -7,7 +8,7 @@ from baccy.cli import main
 
 
 def test_import_command_moves_project_sessions_from_their_header(
-    tmp_path: Path, capsys: CaptureFixture[str]
+    tmp_path: Path, capsys: CaptureFixture[str], monkeypatch: MonkeyPatch
 ) -> None:
     source = tmp_path / 'incoming-project'
     session = source / '2026' / '09' / '24' / '20-00-00'
@@ -18,11 +19,25 @@ def test_import_command_moves_project_sessions_from_their_header(
     backup = tmp_path / 'backup'
     config = tmp_path / 'baccy.toml'
     config.write_text(f'backup_root = "{backup}"\n')
+    relative = 'audio/concert/2026/09/24/20-00-00'
 
+    def copy_file(source_path: str, destination_path: str) -> str:
+        progress = capsys.readouterr()
+        assert progress.out == ''
+        assert progress.err.splitlines() == [
+            f'import waiting for archive lock at {backup}',
+            f'import scanning {source} for sessions',
+            f'import [1/1] copying {relative}',
+            f'import [1/1] copying {relative} (session-record.jsonl)',
+        ]
+        return copy2(source_path, destination_path)
+
+    monkeypatch.setattr('shutil.copy2', copy_file)
+    monkeypatch.setattr('baccy.importer._PROGRESS_INTERVAL_SECONDS', 0)
     assert main(['--config', str(config), 'import', str(source)]) == 0
 
-    destination = backup / 'audio' / 'concert' / '2026' / '09' / '24' / '20-00-00'
-    assert capsys.readouterr().out == 'copied: audio/concert/2026/09/24/20-00-00\n'
+    destination = backup / relative
+    assert capsys.readouterr().out == f'copied: {relative}\n'
     assert (destination / 'session-record.jsonl').exists()
     assert not session.exists()
 
@@ -146,12 +161,19 @@ def test_import_reports_existing_sessions_and_continues(
     assert main([*flags, '--config', str(config), 'import', str(source)]) == 1
 
     status = 'would_copy' if dry_run else 'copied'
-    assert capsys.readouterr().out.splitlines() == [
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [
         f'unchanged: audio/{identical}',
         f'failed: audio/{conflicting} '
         f'(import conflict: session differs from {source / conflicting})',
         f'{status}: audio/{missing}',
     ]
+    for line in [
+        f'import [1/3] comparing audio/{identical}',
+        f'import [2/3] comparing audio/{conflicting}',
+        f'import [3/3] {"checking" if dry_run else "copying"} audio/{missing}',
+    ]:
+        assert line in captured.err.splitlines()
     assert (source / identical / '.note').read_text() == 'original'
     assert (backup / 'audio' / identical / metadata).read_bytes() == b'archive metadata'
     assert (source / conflicting / '.note').read_text() == 'original'

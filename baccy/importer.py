@@ -2,6 +2,8 @@ import json
 import shutil
 import stat
 import tempfile
+import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +14,7 @@ from .copy import ensure_destination_parent, sha256
 from .models import BackupSummary, FileResult, Settings
 
 _RECOVERY_REPORT = 'recs-recovery-report.toml'
+_PROGRESS_INTERVAL_SECONDS = 2
 
 
 def import_recs(
@@ -20,6 +23,8 @@ def import_recs(
     copy_directories: bool,
     project: str | None,
     dry_run: bool = False,
+    *,
+    on_progress: Callable[[str], None] | None = None,
 ) -> BackupSummary:
     if project is not None and (
         not project or Path(project).parts != (project,) or project in {'.', '..'}
@@ -27,15 +32,27 @@ def import_recs(
         raise ValueError('project must be a single path component')
     if dry_run:
         return _import_sessions(
-            directories, settings.backup_root, copy_directories, project, None
+            directories,
+            settings.backup_root,
+            copy_directories,
+            project,
+            None,
+            on_progress,
         )
+    if on_progress is not None:
+        on_progress(f'waiting for archive lock at {settings.backup_root}')
     with BackupLock(settings.backup_root, wait=True) as lock:
         if (settings.backup_root / 'rename-progress.json').exists():
             raise ValueError('a rename is pending; rerun the original rename command')
         catalog = Catalog(settings.backup_root, lock.staging)
         catalog.compact_if_needed()
         return _import_sessions(
-            directories, settings.backup_root, copy_directories, project, catalog
+            directories,
+            settings.backup_root,
+            copy_directories,
+            project,
+            catalog,
+            on_progress,
         )
 
 
@@ -45,13 +62,16 @@ def _import_sessions(
     copy_directories: bool,
     project: str | None,
     catalog: Catalog | None,
+    on_progress: Callable[[str], None] | None,
 ) -> BackupSummary:
     results: list[FileResult] = []
     previewed: dict[Path, Path] = {}
     for directory in directories:
+        if on_progress is not None:
+            on_progress(f'scanning {directory} for sessions')
         with catalog.staging() if catalog is not None else nullcontext():
             sessions = _sessions(directory)
-        for session in sessions:
+        for index, session in enumerate(sessions, 1):
             project_name = (
                 project
                 or _project_name(session)
@@ -69,17 +89,21 @@ def _import_sessions(
             )
             destination = backup_root / relative
             existing = previewed.get(destination, destination)
+            report = _session_progress(
+                on_progress, session, relative, index, len(sessions)
+            )
             detail = None
             if existing.is_symlink() or existing.exists():
                 status, detail = _compare_session(
-                    session, existing, archived=existing == destination
+                    session, existing, report, archived=existing == destination
                 )
             elif catalog is None:
+                report('checking', None)
                 status = 'would_copy'
                 previewed[destination] = session
             else:
                 status, detail = _stage_session(
-                    session, destination, backup_root, catalog, copy_directories
+                    session, destination, backup_root, catalog, copy_directories, report
                 )
             results.append(
                 FileResult(
@@ -92,23 +116,54 @@ def _import_sessions(
     return BackupSummary.from_results(results)
 
 
+def _session_progress(
+    on_progress: Callable[[str], None] | None,
+    session: Path,
+    relative: Path,
+    index: int,
+    total: int,
+) -> Callable[[str, Path | None], None]:
+    last_report = time.monotonic()
+
+    def report(action: str, path: Path | None) -> None:
+        nonlocal last_report
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if path is not None and now - last_report < _PROGRESS_INTERVAL_SECONDS:
+            return
+        detail = f' ({path.relative_to(session)})' if path is not None else ''
+        on_progress(f'[{index}/{total}] {action} {relative}{detail}')
+        last_report = now
+
+    return report
+
+
 def _stage_session(
     session: Path,
     destination: Path,
     backup_root: Path,
     catalog: Catalog,
     copy_directories: bool,
+    report: Callable[[str, Path | None], None],
 ) -> tuple[str, str | None]:
+    def copy_file(source: str, destination: str) -> str:
+        report('copying', Path(source))
+        return shutil.copy2(source, destination)
+
+    report('copying', None)
     ensure_destination_parent(backup_root, backup_root)
     with tempfile.TemporaryDirectory(
         prefix='.baccy-import-', dir=backup_root
     ) as temporary_directory:
         staged = Path(temporary_directory) / session.name
         with catalog.staging():
-            shutil.copytree(session, staged, symlinks=not copy_directories)
+            shutil.copytree(
+                session, staged, symlinks=not copy_directories, copy_function=copy_file
+            )
             _verify_session(session, staged)
         if destination.is_symlink() or destination.exists():
-            return _compare_session(session, destination, archived=True)
+            return _compare_session(session, destination, report, archived=True)
         ensure_destination_parent(backup_root, destination.parent)
         staged.replace(destination)
     catalog.append(
@@ -125,10 +180,15 @@ def _stage_session(
 
 
 def _compare_session(
-    source: Path, destination: Path, *, archived: bool
+    source: Path,
+    destination: Path,
+    report: Callable[[str, Path | None], None],
+    *,
+    archived: bool,
 ) -> tuple[str, str | None]:
+    report('comparing', None)
     try:
-        identical = _same_session(source, destination, archived=archived)
+        identical = _same_session(source, destination, report, archived=archived)
     except OSError as error:
         return 'failed', f'could not compare existing session: {error}'
     if identical:
@@ -136,7 +196,13 @@ def _compare_session(
     return 'failed', f'import conflict: session differs from {source}'
 
 
-def _same_session(source: Path, destination: Path, *, archived: bool = False) -> bool:
+def _same_session(
+    source: Path,
+    destination: Path,
+    report: Callable[[str, Path | None], None],
+    *,
+    archived: bool = False,
+) -> bool:
     if destination.is_symlink() or not destination.is_dir():
         return False
     sources = {p.name: p for p in source.iterdir() if p.name != '.DS_Store'}
@@ -144,8 +210,8 @@ def _same_session(source: Path, destination: Path, *, archived: bool = False) ->
     if (
         archived
         and _RECOVERY_REPORT not in sources
-        and (report := destinations.get(_RECOVERY_REPORT)) is not None
-        and stat.S_ISREG(report.lstat().st_mode)
+        and (recovery_report := destinations.get(_RECOVERY_REPORT)) is not None
+        and stat.S_ISREG(recovery_report.lstat().st_mode)
     ):
         del destinations[_RECOVERY_REPORT]
     if sources.keys() != destinations.keys():
@@ -161,9 +227,10 @@ def _same_session(source: Path, destination: Path, *, archived: bool = False) ->
             if path.readlink() != other.readlink():
                 return False
         elif kind == stat.S_IFREG:
+            report('comparing', path)
             if first.st_size != second.st_size or sha256(path) != sha256(other):
                 return False
-        elif kind != stat.S_IFDIR or not _same_session(path, other):
+        elif kind != stat.S_IFDIR or not _same_session(path, other, report):
             return False
     return True
 

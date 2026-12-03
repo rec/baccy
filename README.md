@@ -210,6 +210,8 @@ conflict and continues importing missing sessions. The command exits with
 status 1 if it found conflicts. Use `baccy --dry-run import PATH` to see which
 sessions would import, be skipped, or conflict.
 
+Import reports progress on stderr and final results on stdout.
+
 For a project directory, the existing `YEAR/MONTH/DAY/TIMESTAMP` layout is
 preserved. For an individual session, baccy derives `YEAR/MONTH/DAY` from the
 session's `started_at` header and keeps its timestamp directory name. Import
