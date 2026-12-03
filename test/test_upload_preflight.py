@@ -1,13 +1,18 @@
 import json
 import subprocess
+import wave
 from pathlib import Path
 
 import pytest
 from botocore.exceptions import ClientError
 
+from baccy.backup import BackupLock, run_backup
 from baccy.catalog import Catalog
+from baccy.importer import import_recs
 from baccy.models import PathSource, ResolvedSource, Settings
+from baccy.sync import sync
 from baccy.upload import publish_sessions
+from baccy.upload_plan import ArtifactPlan
 
 
 def test_upload_reports_every_missing_source_before_contacting_destinations(
@@ -91,6 +96,68 @@ def test_unchanged_publication_reuses_recorded_source_hash(
     )
 
     assert publish_sessions([source], settings, dry_run=False)[0].status == 'unchanged'
+
+
+def test_import_can_commit_during_encoding_and_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings.model_validate(
+        {
+            'backup_root': tmp_path / 'backup',
+            'discover_removable': False,
+            'uploads': [
+                {
+                    'name': 'archive',
+                    'match': 'True',
+                    'encoding': {'format': 'mp3', 'bitrate_kbps': 128},
+                    'destination': 's3:archive',
+                }
+            ],
+        }
+    )
+    root = settings.backup_root
+    outgoing = root / 'audio' / 'project' / 'outgoing'
+    _session(outgoing, 'audio.wav')
+    with wave.open(str(outgoing / 'audio.wav'), 'wb') as audio:
+        audio.setparams((1, 2, 48_000, 48_000, 'NONE', 'not compressed'))
+        audio.writeframes(b'\0\0' * 48_000)
+
+    incoming = tmp_path / 'incoming'
+    for name in ('during-encode', 'during-upload'):
+        journal = incoming / name / 'session-record.jsonl'
+        journal.parent.mkdir(parents=True)
+        journal.write_text(
+            '{"type":"header","project_name":"project",'
+            '"started_at":"2026-09-24T20:00:00Z"}\n'
+        )
+
+    def commit_import(name: str) -> None:
+        # A nonblocking probe fails the test instead of deadlocking on regression.
+        with BackupLock(root):
+            pass
+        assert import_recs([incoming / name], settings, False, None).copied == 1
+
+    def encode(command: list[str], **kwargs: object) -> None:
+        assert command[0] == 'ffmpeg'
+        commit_import('during-encode')
+        Path(command[-1]).write_bytes(b'encoded')
+
+    def transfer(plan: ArtifactPlan, path: Path) -> bool:
+        with pytest.raises(RuntimeError, match=r'\.publish\.lock'):
+            sync([], settings)
+        commit_import('during-upload')
+        return True
+
+    monkeypatch.setattr('baccy.backup.NetworkDiscovery.discover', lambda self: [])
+    monkeypatch.setattr('baccy.upload.subprocess.run', encode)
+    monkeypatch.setattr('baccy.upload._upload', transfer)
+    monkeypatch.setattr('baccy.catalog._COMPACT_AFTER', 1)
+
+    assert run_backup(settings).uploaded == 1
+    catalog = Catalog(root)
+    for name in ('during-encode', 'during-upload'):
+        relative = Path('audio/project/2026/09/24') / name
+        assert catalog.latest(str(incoming / name), relative, 'import') is not None
 
 
 def test_missing_source_does_not_block_another_session(

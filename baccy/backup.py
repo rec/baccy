@@ -79,7 +79,10 @@ def run_backup(
             dry_run=True,
             on_write=on_write,
         )
-    with BackupLock(settings.backup_root, wait=True) as lock:
+    with (
+        BackupLock(settings.backup_root, wait=True, publication=True),
+        BackupLock(settings.backup_root, wait=True) as lock,
+    ):
         if (settings.backup_root / 'rename-progress.json').exists():
             return models.BackupSummary.from_results(
                 [
@@ -253,8 +256,10 @@ def _project_name(candidate: models.Candidate) -> str | None:
 
 
 class BackupLock:
-    def __init__(self, backup_root: Path, *, wait: bool = False) -> None:
-        self.path = backup_root / '.lock'
+    def __init__(
+        self, backup_root: Path, *, wait: bool = False, publication: bool = False
+    ) -> None:
+        self.path = backup_root / ('.publish.lock' if publication else '.lock')
         self.wait = wait
         self.file: TextIO | None = None
 
@@ -267,9 +272,7 @@ class BackupLock:
         except BlockingIOError as error:
             self.file.close()
             self.file = None
-            raise RuntimeError(
-                f'backup root is already locked: {self.path.parent}'
-            ) from error
+            raise RuntimeError(f'backup root is already locked: {self.path}') from error
         return self
 
     @contextmanager

@@ -417,7 +417,9 @@ At the backup root:
 - `events.jsonl` records copied, uploaded, failed, and deferred files.
   A deferred file is recorded once until it is successfully copied.
 - Backup and import can stage copies concurrently. `.lock` serializes changes
-  to the archive and catalog.
+  to the archive and catalog. Encoding and remote transfers release `.lock`,
+  so imports can finish while the daemon publishes. `.publish.lock` keeps
+  backup, sync, and rename from changing the same remote files concurrently.
 
 Each new file is copied to a temporary file beside its destination, flushed to
 disk, and atomically renamed only after the source has passed its snapshot

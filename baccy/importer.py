@@ -41,7 +41,17 @@ def import_recs(
         )
     if on_progress is not None:
         on_progress(f'waiting for archive lock at {settings.backup_root}')
-    with BackupLock(settings.backup_root, wait=True) as lock:
+    root = settings.backup_root.resolve()
+    moves_archive_files = not copy_directories and any(
+        directory.is_relative_to(root) or root.is_relative_to(directory)
+        for directory in (p.resolve() for p in directories)
+    )
+    with (
+        BackupLock(settings.backup_root, wait=True, publication=True)
+        if moves_archive_files
+        else nullcontext(),
+        BackupLock(settings.backup_root, wait=True) as lock,
+    ):
         if (settings.backup_root / 'rename-progress.json').exists():
             raise ValueError('a rename is pending; rerun the original rename command')
         catalog = Catalog(settings.backup_root, lock.staging)

@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from .backup import BackupLock
+from .catalog import Catalog
 from .models import BackupSummary, PathSource, ResolvedSource, Settings
 from .upload import publish_sessions
 
@@ -26,7 +27,10 @@ def sync(
             verify=verify,
         )
     else:
-        with BackupLock(settings.backup_root):
+        with (
+            BackupLock(settings.backup_root, publication=True),
+            BackupLock(settings.backup_root, wait=True) as lock,
+        ):
             if (settings.backup_root / 'rename-progress.json').exists():
                 raise ValueError(
                     'a rename is pending; rerun the original rename command'
@@ -37,6 +41,7 @@ def sync(
                 dry_run=False,
                 sync=True,
                 directories=selected or None,
+                catalog=Catalog(settings.backup_root, lock.staging),
                 verify=verify,
             )
     return BackupSummary.from_results(results)

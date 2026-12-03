@@ -44,7 +44,9 @@ def publish_sessions(
     session_roots: list[Path] = []
     scanned = 0
     for source in sources:
-        for journal in sorted(source.root.glob('**/session-record.jsonl')):
+        with catalog.staging():
+            journals = sorted(source.root.glob('**/session-record.jsonl'))
+        for journal in journals:
             if journal.is_symlink():
                 continue
             if directories is not None and not any(
@@ -72,11 +74,14 @@ def publish_sessions(
             artifacts.extend(plans)
             session_roots.extend([journal.parent] * len(plans))
             results.extend(failures)
-    pages = [
-        (page, landing_page.upload)
-        for landing_page in settings.landing_pages
-        for page in upload_plan._landing_page_plans(artifacts, landing_page, settings)
-    ]
+    with catalog.staging():
+        pages = [
+            (page, landing_page.upload)
+            for landing_page in settings.landing_pages
+            for page in upload_plan._landing_page_plans(
+                artifacts, landing_page, settings
+            )
+        ]
     targets = Counter(
         (upload_plan._destination_identity(plan.destination), plan.target.as_posix())
         for plan in [*artifacts, *(page for page, _ in pages)]
@@ -176,9 +181,10 @@ def _publish_session(
     sync: bool,
 ) -> tuple[list[upload_plan.ArtifactPlan], list[models.FileResult]]:
     try:
-        segments = upload_plan._completed_segments(
-            session_root / 'session-record.jsonl'
-        )
+        with catalog.staging():
+            segments = upload_plan._completed_segments(
+                session_root / 'session-record.jsonl'
+            )
     except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
         return [], _record_failure(
             catalog,
@@ -199,17 +205,18 @@ def _publish_session(
     ]
     if missing:
         return [], missing
-    return upload_plan._artifact_plans(
-        segments,
-        source_name,
-        session_root,
-        relative_session,
-        project_name,
-        settings,
-        expressions,
-        sync,
-        catalog,
-    )
+    with catalog.staging():
+        return upload_plan._artifact_plans(
+            segments,
+            source_name,
+            session_root,
+            relative_session,
+            project_name,
+            settings,
+            expressions,
+            sync,
+            catalog,
+        )
 
 
 def _materialize_and_upload_landing_page(
@@ -227,17 +234,18 @@ def _materialize_and_upload_landing_page(
         return [_landing_page_result(plan, 'would_upload')]
     destination_id = upload_plan._destination_identity(plan.destination)
     if sync:
-        if destination_id not in remote_targets:
-            remote_targets[destination_id] = _remote_targets(plan.destination)
-        remote_size = remote_targets[destination_id].get(plan.target.as_posix())
-        metadata_matches = remote_size == len(plan.content.encode()) and (
-            not isinstance(plan.destination, models.S3Destination)
-            or _remote_s3_identity(plan.destination, plan.target) == plan.identity
-        )
-        if metadata_matches and verify:
-            metadata_matches = _remote_hash(plan.destination, plan.target) == (
-                hashlib.sha256(plan.content.encode()).hexdigest()
+        with catalog.staging():
+            if destination_id not in remote_targets:
+                remote_targets[destination_id] = _remote_targets(plan.destination)
+            remote_size = remote_targets[destination_id].get(plan.target.as_posix())
+            metadata_matches = remote_size == len(plan.content.encode()) and (
+                not isinstance(plan.destination, models.S3Destination)
+                or _remote_s3_identity(plan.destination, plan.target) == plan.identity
             )
+            if metadata_matches and verify:
+                metadata_matches = _remote_hash(plan.destination, plan.target) == (
+                    hashlib.sha256(plan.content.encode()).hexdigest()
+                )
         if metadata_matches:
             return [_landing_page_result(plan, 'unchanged')]
     elif catalog.latest(plan.project, Path(plan.identity), 'landing_page') is not None:
@@ -246,7 +254,8 @@ def _materialize_and_upload_landing_page(
         on_write(_landing_page_result(plan, 'writing'))
     path = _materialize_landing_page(plan, catalog.path.parent)
     try:
-        uploaded = _upload_landing_page(plan, path)
+        with catalog.staging():
+            uploaded = _upload_landing_page(plan, path)
     except (BotoCoreError, ClientError, OSError, subprocess.SubprocessError) as error:
         return [_landing_page_result(plan, 'failed', str(error))]
     if sync:
@@ -335,7 +344,8 @@ def _materialize_and_upload(
         ]
     if sync:
         if destination_id not in remote_targets:
-            remote_targets[destination_id] = _remote_targets(plan.destination)
+            with catalog.staging():
+                remote_targets[destination_id] = _remote_targets(plan.destination)
         targets = remote_targets[destination_id]
         record = catalog.latest_target(destination_id, plan.target.as_posix())
         source_stat = source.stat()
@@ -362,15 +372,17 @@ def _materialize_and_upload(
             and isinstance(plan.destination, models.S3Destination)
             and (record is not None)
         ):
-            metadata_matches = _remote_s3_identity(
-                plan.destination, plan.target
-            ) == record.get('relative_path')
-        if metadata_matches and verify:
-            artifact = _materialize(plan, source, catalog.path.parent)
-            try:
-                metadata_matches = upload_plan._source_hash(artifact) == _remote_hash(
+            with catalog.staging():
+                metadata_matches = _remote_s3_identity(
                     plan.destination, plan.target
-                )
+                ) == record.get('relative_path')
+        if metadata_matches and verify:
+            artifact = _materialize(plan, source, catalog)
+            try:
+                with catalog.staging():
+                    metadata_matches = upload_plan._source_hash(
+                        artifact
+                    ) == _remote_hash(plan.destination, plan.target)
             finally:
                 if plan.rule.encoding.format == 'mp3':
                     artifact.unlink(missing_ok=True)
@@ -399,10 +411,11 @@ def _materialize_and_upload(
             )
         )
     try:
-        artifact = _materialize(plan, source, catalog.path.parent)
+        artifact = _materialize(plan, source, catalog)
         try:
             artifact_size = artifact.stat().st_size
-            uploaded = _upload(plan, artifact)
+            with catalog.staging():
+                uploaded = _upload(plan, artifact)
         finally:
             if plan.rule.encoding.format == 'mp3':
                 artifact.unlink(missing_ok=True)
@@ -454,7 +467,7 @@ def _materialize_and_upload(
 
 
 def _materialize(
-    plan: upload_plan.ArtifactPlan, source: Path, backup_root: Path
+    plan: upload_plan.ArtifactPlan, source: Path, catalog: Catalog
 ) -> Path:
     if plan.rule.encoding.format == 'source':
         return source
@@ -466,7 +479,9 @@ def _materialize(
             temporary = Path(file.name)
         output = temporary
     else:
-        output = backup_root / 'artifacts' / plan.identity / f'artifact.{extension}'
+        output = (
+            catalog.path.parent / 'artifacts' / plan.identity / f'artifact.{extension}'
+        )
         if output.is_file():
             return output
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -481,9 +496,13 @@ def _materialize(
         else:
             command.extend(['-c:a', 'flac'])
         command.append(str(temporary))
-        subprocess.run(
-            command, capture_output=True, check=True, timeout=_COMMAND_TIMEOUT_SECONDS
-        )
+        with catalog.staging():
+            subprocess.run(
+                command,
+                capture_output=True,
+                check=True,
+                timeout=_COMMAND_TIMEOUT_SECONDS,
+            )
         if extension != 'mp3':
             temporary.replace(output)
     except (OSError, subprocess.SubprocessError, KeyboardInterrupt):

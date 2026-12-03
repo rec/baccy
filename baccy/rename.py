@@ -99,7 +99,10 @@ def rename_files(
     regular_expression: bool = False,
 ) -> bool:
     root = settings.backup_root / 'audio'
-    with BackupLock(settings.backup_root):
+    with (
+        BackupLock(settings.backup_root, publication=True),
+        BackupLock(settings.backup_root, wait=True),
+    ):
         progress = _read_progress(settings.backup_root)
         if progress is None:
             _validate_files(root, files)
