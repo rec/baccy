@@ -117,8 +117,9 @@ def test_global_dry_run_previews_import_without_writing(
 
 
 @pytest.mark.parametrize('dry_run', [False, True])
+@pytest.mark.parametrize('metadata', ['.DS_Store', 'recs-recovery-report.toml'])
 def test_import_reports_existing_sessions_and_continues(
-    tmp_path: Path, capsys: CaptureFixture[str], dry_run: bool
+    tmp_path: Path, capsys: CaptureFixture[str], dry_run: bool, metadata: str
 ) -> None:
     source = tmp_path / 'pi-recordings'
     backup = tmp_path / 'backup'
@@ -138,7 +139,8 @@ def test_import_reports_existing_sessions_and_continues(
         session.mkdir(parents=True)
         (session / 'session-record.jsonl').write_text('{"type":"header"}\n')
         (session / '.note').write_text(content)
-    (backup / 'audio' / identical / '.DS_Store').write_bytes(b'Finder metadata')
+    for relative in (identical, conflicting):
+        (backup / 'audio' / relative / metadata).write_bytes(b'archive metadata')
 
     flags = ['--dry-run'] if dry_run else []
     assert main([*flags, '--config', str(config), 'import', str(source)]) == 1
@@ -151,6 +153,7 @@ def test_import_reports_existing_sessions_and_continues(
         f'{status}: audio/{missing}',
     ]
     assert (source / identical / '.note').read_text() == 'original'
+    assert (backup / 'audio' / identical / metadata).read_bytes() == b'archive metadata'
     assert (source / conflicting / '.note').read_text() == 'original'
     assert (backup / 'audio' / conflicting / '.note').read_text() == 'modified'
     assert (source / missing).exists() is dry_run

@@ -11,6 +11,8 @@ from .catalog import Catalog
 from .copy import ensure_destination_parent, sha256
 from .models import BackupSummary, FileResult, Settings
 
+_RECOVERY_REPORT = 'recs-recovery-report.toml'
+
 
 def import_recs(
     directories: list[Path],
@@ -69,7 +71,9 @@ def _import_sessions(
             existing = previewed.get(destination, destination)
             detail = None
             if existing.is_symlink() or existing.exists():
-                status, detail = _compare_session(session, existing)
+                status, detail = _compare_session(
+                    session, existing, archived=existing == destination
+                )
             elif catalog is None:
                 status = 'would_copy'
                 previewed[destination] = session
@@ -104,7 +108,7 @@ def _stage_session(
             shutil.copytree(session, staged, symlinks=not copy_directories)
             _verify_session(session, staged)
         if destination.is_symlink() or destination.exists():
-            return _compare_session(session, destination)
+            return _compare_session(session, destination, archived=True)
         ensure_destination_parent(backup_root, destination.parent)
         staged.replace(destination)
     catalog.append(
@@ -120,9 +124,11 @@ def _stage_session(
     return 'copied', None
 
 
-def _compare_session(source: Path, destination: Path) -> tuple[str, str | None]:
+def _compare_session(
+    source: Path, destination: Path, *, archived: bool
+) -> tuple[str, str | None]:
     try:
-        identical = _same_session(source, destination)
+        identical = _same_session(source, destination, archived=archived)
     except OSError as error:
         return 'failed', f'could not compare existing session: {error}'
     if identical:
@@ -130,11 +136,18 @@ def _compare_session(source: Path, destination: Path) -> tuple[str, str | None]:
     return 'failed', f'import conflict: session differs from {source}'
 
 
-def _same_session(source: Path, destination: Path) -> bool:
+def _same_session(source: Path, destination: Path, *, archived: bool = False) -> bool:
     if destination.is_symlink() or not destination.is_dir():
         return False
     sources = {p.name: p for p in source.iterdir() if p.name != '.DS_Store'}
     destinations = {p.name: p for p in destination.iterdir() if p.name != '.DS_Store'}
+    if (
+        archived
+        and _RECOVERY_REPORT not in sources
+        and (report := destinations.get(_RECOVERY_REPORT)) is not None
+        and stat.S_ISREG(report.lstat().st_mode)
+    ):
+        del destinations[_RECOVERY_REPORT]
     if sources.keys() != destinations.keys():
         return False
     for name, path in sources.items():
