@@ -4,7 +4,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import TextIO
@@ -134,7 +134,7 @@ def _install(application: Application, config: Path, install: InstallCommand) ->
 
 
 @contextmanager
-def _capture_install_output(output: TextIO) -> Iterator[None]:
+def _capture_install_output(output: TextIO) -> Generator[None]:
     stdout, stderr = os.dup(1), os.dup(2)
     try:
         sys.stdout.flush()

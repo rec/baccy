@@ -87,8 +87,8 @@ class DaemonLogFormatter(logging.Formatter):
             'logger': record.name,
             'message': record.getMessage(),
         }
-        if record.exc_info is not None:
-            value['exception'] = self.formatException(record.exc_info)
+        if exc_info := record.exc_info:
+            value['exception'] = self.formatException(exc_info)
         return json.dumps(value, separators=(',', ':'))
 
 
