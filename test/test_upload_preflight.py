@@ -479,6 +479,35 @@ def test_s3_sync_uses_recorded_identity_without_downloading(
     assert client.uploads == 2
 
 
+def test_upload_planning_reuses_hash_until_audio_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'audio'
+    session = root / 'project' / 'session'
+    _session(session, 'audio.flac')
+    audio = session / 'audio.flac'
+    audio.write_bytes(b'audio')
+    settings = _settings(tmp_path)
+    source = _source(root)
+    hashed: list[Path] = []
+    monkeypatch.setattr(
+        'baccy.upload_plan._source_hash', lambda path: hashed.append(path) or 'digest'
+    )
+    assert (
+        publish_sessions([source], settings, dry_run=True)[0].status == 'would_upload'
+    )
+    assert (
+        publish_sessions([source], settings, dry_run=True)[0].status == 'would_upload'
+    )
+    assert hashed == [audio]
+
+    audio.write_bytes(b'changed audio')
+    assert (
+        publish_sessions([source], settings, dry_run=True)[0].status == 'would_upload'
+    )
+    assert hashed == [audio, audio]
+
+
 def test_verified_sync_detects_same_size_remote_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

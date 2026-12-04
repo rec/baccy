@@ -234,12 +234,26 @@ def test_upload_rules_include_main_tracks_on_dry_run(tmp_path: Path) -> None:
     assert not (tmp_path / 'backup').exists()
 
 
-def test_upload_accepts_compact_recs_v5_audio_records(tmp_path: Path) -> None:
+@pytest.mark.parametrize('separate_capture_clock', [False, True])
+def test_upload_accepts_compact_recs_v5_audio_records(
+    tmp_path: Path, separate_capture_clock: bool
+) -> None:
     root = tmp_path / 'recs'
     session = root / 'project' / 'session'
     audio = session / 'audio' / 'mic.flac'
     audio.parent.mkdir(parents=True)
     audio.write_bytes(b'audio')
+    clock = 'capture-clock' if separate_capture_clock else 'mic-clock'
+    clock_record = {
+        'type': 'clock_observation',
+        'timebases': [
+            {
+                'name': clock,
+                'kind': 'physical',
+                'rate': {'numerator': 48_000, 'denominator': 1},
+            },
+        ],
+    }
     (session / 'session-record.jsonl').write_text(
         '\n'.join(
             [
@@ -253,12 +267,13 @@ def test_upload_accepts_compact_recs_v5_audio_records(tmp_path: Path) -> None:
                         'sample_rate': 48_000,
                     }
                 ),
+                *([json.dumps(clock_record)] if separate_capture_clock else []),
                 json.dumps(
                     {
                         'type': 'file_started',
                         'timestamp': '2026-09-24T20:00:00Z',
                         'stream_id': 'audio:Mic:1',
-                        'clock_id': 'mic-clock',
+                        'clock_id': clock,
                         'path': 'audio/mic.flac',
                         'source_channels': [1],
                     }
@@ -268,7 +283,7 @@ def test_upload_accepts_compact_recs_v5_audio_records(tmp_path: Path) -> None:
                         'type': 'file_finished',
                         'timestamp': '2026-09-24T20:01:00Z',
                         'stream_id': 'audio:Mic:1',
-                        'clock_id': 'mic-clock',
+                        'clock_id': clock,
                         'path': 'audio/mic.flac',
                         'source_channels': [1],
                         'frame_count': 48_000,
@@ -284,7 +299,7 @@ def test_upload_accepts_compact_recs_v5_audio_records(tmp_path: Path) -> None:
             'uploads': [
                 {
                     'name': 'archive',
-                    'match': 'format == "flac" and device == "Mic"',
+                    'match': 'format == "flac" and device == "Mic" and duration == 1',
                     'encoding': {'format': 'source'},
                     'destination': 's3:archive',
                 }

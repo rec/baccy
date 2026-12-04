@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
@@ -82,6 +83,7 @@ def planned_source_uploads(settings: models.Settings) -> list[ArtifactPlan]:
 def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Segment]:
     starts: dict[tuple[str, str], dict[str, object]] = {}
     source_details: dict[str, tuple[str, int]] = {}
+    clock_rates: dict[str, int] = {}
     segments: list[Segment] = []
     with journal.open() as file:
         for line in file:
@@ -93,6 +95,9 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
             record_type = value.get('type')
             if record_type == 'source_online':
                 _record_source_details(value, source_details)
+                continue
+            if record_type == 'clock_observation':
+                _record_clock_rates(value, clock_rates)
                 continue
             if not _is_audio_record(value):
                 continue
@@ -108,7 +113,12 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
             elif (start := starts.get(identity)) is not None:
                 if (
                     segment := _segment(
-                        start, value, journal, source_details, warn_zero_frames
+                        start,
+                        value,
+                        journal,
+                        source_details,
+                        clock_rates,
+                        warn_zero_frames,
                     )
                 ) is not None:
                     segments.append(segment)
@@ -130,6 +140,24 @@ def _record_source_details(
         source_details[clock_id] = source, sample_rate
 
 
+def _record_clock_rates(record: dict[str, object], rates: dict[str, int]) -> None:
+    timebases = record.get('timebases')
+    if not isinstance(timebases, list):
+        return
+    for timebase in timebases:
+        if not isinstance(timebase, dict) or timebase.get('kind') != 'physical':
+            continue
+        name, rate = timebase.get('name'), timebase.get('rate')
+        if isinstance(name, str) and isinstance(rate, dict):
+            numerator = rate.get('numerator')
+            if (
+                type(numerator) is int
+                and numerator > 0
+                and rate.get('denominator') == 1
+            ):
+                rates[name] = numerator
+
+
 def _is_audio_record(record: dict[str, object]) -> bool:
     stream_id = record.get('stream_id')
     return record.get('media_type') == 'audio' or (
@@ -142,6 +170,7 @@ def _segment(
     finish: dict[str, object],
     journal: Path,
     source_details: dict[str, tuple[str, int]],
+    clock_rates: dict[str, int],
     warn_zero_frames: bool,
 ) -> Segment | None:
     path = start.get('path')
@@ -165,6 +194,8 @@ def _segment(
         if details is not None:
             source = source if isinstance(source, str) else details[0]
             sample_rate = details[1]
+        else:
+            sample_rate = clock_rates.get(clock_id)
     if not isinstance(format_name, str) and isinstance(path, str):
         format_name = Path(path).suffix.removeprefix('.')
     if (
@@ -240,7 +271,6 @@ def _artifact_plans(
 ) -> tuple[list[ArtifactPlan], list[models.FileResult]]:
     plans: list[ArtifactPlan] = []
     results: list[models.FileResult] = []
-    hashes: dict[Path, str] = {}
     named_main_tracks = {
         (segment.source, segment.track)
         for segment in segments
@@ -298,21 +328,28 @@ def _artifact_plans(
                     if catalog is not None and not sync
                     else None
                 )
-                source_stat = source_path.stat() if record is not None else None
                 if sync:
                     source_hash = segment.path.as_posix()
-                elif (
-                    record is not None
-                    and source_stat is not None
-                    and record.get('size') == source_stat.st_size
-                    and record.get('mtime_ns') == source_stat.st_mtime_ns
-                    and isinstance(record.get('source_hash'), str)
-                ):
-                    source_hash = str(record['source_hash'])
                 else:
-                    if source_path not in hashes:
-                        hashes[source_path] = _source_hash(source_path)
-                    source_hash = hashes[source_path]
+                    source_stat = source_path.stat()
+                    if (
+                        record is not None
+                        and record.get('size') == source_stat.st_size
+                        and record.get('mtime_ns') == source_stat.st_mtime_ns
+                        and isinstance(saved_hash := record.get('source_hash'), str)
+                    ):
+                        source_hash = saved_hash
+                    else:
+                        source_hash = _planned_source_hash(
+                            source_path,
+                            (
+                                source_stat.st_dev,
+                                source_stat.st_ino,
+                                source_stat.st_size,
+                                source_stat.st_mtime_ns,
+                                source_stat.st_ctime_ns,
+                            ),
+                        )
                 identity = _artifact_identity(
                     session=relative_session,
                     source_hash=source_hash,
@@ -473,6 +510,12 @@ def _artifact_identity(
         'destination': destination.model_dump(mode='json'),
     }
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+@lru_cache(maxsize=16_384)
+def _planned_source_hash(path: Path, _revision: tuple[int, ...]) -> str:
+    # Keep planning hashes across watcher passes, even before an upload is recorded.
+    return _source_hash(path)
 
 
 def _source_hash(path: Path) -> str:
