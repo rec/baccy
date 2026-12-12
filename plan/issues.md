@@ -1,93 +1,30 @@
-# baccy issues
+# baccy review, 12 December 2026
 
-Static review of `6129004`, 12 December 2026. Paths below are relative to the repository. The checks describe how to reproduce each risk. No live transfers, failure injection or destructive tests were run.
+[Original findings and reproduction steps](https://github.com/rec/baccy/blob/a51dbf176a362a406a0d00da02dd076f8f535d8b/plan/issues.md)
+for `6129004`. The table maps all 39 findings to the changes on main.
 
-## P0 · Protect recordings and remote copies
+| Findings | Resolution | Change |
+| --- | --- | --- |
+| 1, 5 | Verify complete sessions before moving, claim the source before cleanup, reject links and open media through checked directories. | `1478d26`, `dda03a2` |
+| 2, 25 | Check archive revisions and ownership across cards, Pis and imports. Identical audio does not transfer ownership. | `a6d0f0d`, `af409c4` |
+| 3, 4, 11, 24 | Key derivatives by content, track the latest target, include rendered page bytes and verify repairs before recording success. | `dda03a2` |
+| 6, 26 | Recheck both S3 revisions before conditional deletion. Upload SSH replacements to unique temporary names. | `b7cc1b0` |
+| 7, 8, 21 | Stage journal snapshots, recover interrupted event boundaries and close temporary descriptors on failure. | `a6d0f0d` |
+| 9, 20, 30 | Run reconciliation on request, interrupt lock waits, separate polling schedules and scope notifications to scanned sources. | `256c074`, `542d4cf`, `dc32406` |
+| 10, 29 | Check collisions across the project, defer partial indexes and report incomplete inventories. | `dda03a2`, `b7cc1b0` |
+| 12, 35 | Read stored audio lengths, handle legacy stream names and canonical escapes, and build reccy as a noneditable dependency. | `142f3ce` |
+| 13, 14, 15 | Report inaccessible directories, consult journals independently of filters and constrain volume selections to their mount. | `af409c4`, `989d297` |
+| 16, 17 | Check journal revisions before repair and publish prepared sessions in one rename. | `142f3ce` |
+| 18, 19, 22 | Expire transient discovery failures, bound probes and contain malformed listings and incompatible expressions. | `989d297` |
+| 23, 27, 28 | Serialize service installation and rollback. Persist absolute configuration paths and reject missing files. | `ef97e7e` |
+| 31, 32 | Cache one digest per current source revision and stream network inventory from disk. | `dda03a2`, `542d4cf` |
+| 33, 34 | Share copy decisions, digest reading, transport, S3 and MP3 naming. Clarify lock, destination check and audio names. | `a6d0f0d`, `256c074`, `989d297`, `b7cc1b0`, `142f3ce` |
+| 36–39 | Correct examples, network behavior, publishing, restore paths and recovery instructions. | [README](../README.md), [quick start](../doc/index.md) |
 
-1. **Move import can delete uncopied recordings.** `baccy/importer.py` in `_stage_session` and `_verify_session` checks sizes, publishes the staged tree, writes the catalog and recursively removes the source. A writer can add a file after verification, change bytes without changing size, or replace the source directory while the importer waits for the lock. The removal then deletes data absent from the archive. Refuse moves of active sessions, establish exclusive ownership before removal, verify the full tree and retain the source on any uncertainty. Test a late file, a same-size rewrite and directory replacement between verification and cleanup.
+## Verification boundaries
 
-2. **Different sources can overwrite the same recording.** `baccy/copy.py` in `_destination` and `commit_snapshot`, and `baccy/network.py` in `_backup_remote_file`, share one audio namespace. Two cards or Pis with the same project, session timestamp and filename can replace each other's audio or create a mixed session. The source-specific catalog can then label both copies unchanged when their sizes match. Remote collision counting covers only roots on one host. Check ownership across passes and sources, allow identical content and report differing content as a conflict. Test two equal-length files with different bytes, including reversed discovery order and an imported destination.
-
-3. **Verified S3 repairs can silently fail.** `baccy/upload.py:316` and `:534`, `baccy/upload_plan.py` in `_artifact_plans`. Sync uses a relative path as the source hash. Replace an already synced file with different bytes of the same length and keep the journal fixed. Even when verification detects the mismatch, the final S3 HEAD check can accept the old identity and length and return unchanged. The new local metadata is then recorded as successful. The same shortcut affects verified pages. Force replacement after a confirmed mismatch and verify the resulting object. Exercise the real decision path through the S3 adapter with a fake object store.
-
-4. **Sync can serve stale FLAC derivatives.** `baccy/upload.py:469` uses an existing artifact at the plan identity without checking its source. Sync's path-based identity survives a source edit. Even a remote checksum comparison can use the stale local artifact as its reference. Keep cheap remote inventory checks, then calculate a content-based key before materializing or verifying a derivative. Test editing a source between two syncs with the artifact cache intact.
-
-5. **Session paths can escape the archive.** `baccy/importer.py` follows links in copy mode and preserves them in move mode. `baccy/upload_plan.py` rejects absolute paths and `..`, but `baccy/upload.py` follows links when reading media. A linked file or parent can publish unrelated local data. A directory cycle can also exhaust space during import. Apply the resolved containment check already used in `baccy/recs.py` before copying and publishing, and protect against link replacement while opening. Test both import modes and a link added after import.
-
-6. **A resumed rename can delete the only correct S3 object.** `baccy/rename.py:134` trusts previously completed copy steps. Before deletion it checks only that the replacement exists and that the source still exists. Change either key after interruption and the retry can delete newer data or leave a corrupt replacement. Persist the verified object revisions, recheck both before deletion and condition deletion on the verified source revision. Test interruption after copy followed by independent replacement of each key.
-
-## P1 · Correctness and recovery
-
-7. **Appending JSONL changes the archive before verification.** `baccy/copy.py` in `_append_jsonl` appends in place and only then checks the digest. A changed source, short write or full disk can leave a corrupt tail even when the result says deferred or failed. This path also bypasses the regular destination's symlink checks. Verify a staged replacement before publication, or provide crash-safe rollback. Test a changed prefix, write failure midway and a linked destination.
-
-8. **A torn catalog line poisons the next restart.** `baccy/catalog.py` in `_load_state` tolerates an incomplete final line. The next append concatenates the new event onto it, creating a complete malformed line that blocks future loads. A valid final object lacking a newline has the same boundary problem. Repair the boundary under the writer lock, preserving valid events. Test load, append and reopen for both tails, including a read-only preview.
-
-9. **Daemon sync acknowledges work it never performs.** `baccy/cli.py:241`, `baccy/application.py` in `rpc_command`, and `baccy/watch.py`. The request wakes the ordinary backup action, which trusts the catalog. Delete a remote object and request daemon sync. The missing object can remain missing. Dispatch actual reconciliation and retain requests arriving during a pass. Test from the RPC through the next watcher action. Current CLI tests stop at scheduling.
-
-10. **A directory-limited sync can replace a complete project index with a subset.** `baccy/upload.py:25` filters journals before grouping pages and checking collisions. Sync one month of a two-month project and its shared index can lose the other month. A flattened MP3 target can also collide with an excluded session. Validate against the full affected project and build complete pages, or defer shared outputs. Include failed journal reads so a temporarily incomplete project cannot shrink a published index.
-
-11. **Historical success can hide a later overwrite.** `baccy/upload.py:222` and `:634` look up any past success by identity. Publish page A, then B at the same target, then restore A. The old A entry skips the write while B remains online. Audio has the same issue when rules change back. Check the latest destination and target record against the desired identity. Include the rendered page bytes in the identity so changes to the bundled template also publish.
-
-12. **Duration rules can publish short clips.** `baccy/upload_plan.py` in `_segment` treats the terminal frame position as a file length. In the 16 October 22-59-51 journal a segment ends at frame 4,275,840 but stores 2,401,920 frames. At 48 kHz that is about 50 seconds of audio, not 89. Use the stored quantity for records with that contract and handle legacy or repaired records explicitly. Check the existing axto transfer fixture before changing selection. A blanket substitution removed an expected MP3 in an earlier test run.
-
-13. **Unreadable input can look like a completed backup.** `baccy/scan.py:_files` and `baccy/discovery.py:_recs_session_directories` silently skip permission errors. A recognized source with no reported errors can trigger a completion notification. Surface inaccessible subtrees as incomplete while copying readable siblings. Test a denied child directory and an unplug during traversal.
-
-14. **Unfinished audio can bypass local filtering.** `baccy/scan.py` derives active files only from journals that survived include and exclude rules. A FLAC-only selection drops the evidence that a writer is active. Network copies also use size and whole-second mtime alone, even when some writers are allowed. Consult journal state independently of file selection and defer active payloads. Test a paused writer older than the stability interval.
-
-15. **Volume paths can select the wrong disk.** `baccy/models.py:VolumeSource` accepts absolute and parent-relative paths. Joining them to the UUID-matched mount in `baccy/discovery.py:90` can select an unrelated directory. Reuse the relative-root validation and check resolved containment, including linked parents. Test an absolute path, a parent component and a link outside the volume.
-
-16. **Repair tools can discard newer journal data.** `scripts/repair_imported_session.py:75` drops a partial tail and recognizes audio only by media type. Compact audio stream IDs can therefore trigger fallback to obsolete evidence. Both repair scripts replace journals without checking for intervening writes. Require a stable, offline input, reject incomplete records and share the audio predicate. Test compact records alongside old evidence and an append during repair.
-
-17. **OpenLoop preparation can strand a session.** `scripts/prepare_openloop.py:132` publishes the directory before giving the journal its final name. Interruption between renames leaves an invisible session that blocks retries. Earlier failures leave potentially large staging directories. Finish the journal in private staging, publish once, and clean up only the staging tree owned by that attempt. Test interruption at both boundaries.
-
-## P1 · Watcher liveness and resources
-
-18. **Transient SSH failures can exclude a Pi indefinitely.** `baccy/network.py:NetworkDiscovery.discover` marks a MAC seen before probing. After connection retries fail, it never gets probed again, even after disappearance and reconnection. These sets also retain departed machines for the process lifetime. Expire transient failures on departure or after bounded backoff. Preserve the separate authentication-rejection policy. Test a Pi that boots SSH late.
-
-19. **One blocked probe can stop every source.** Discovery waits for all worker futures before local copying. `_ssh` allows four hours for even a directory probe, and an expired probe raises through discovery before the backup begins. The SSH connection timeout does not bound an accepted but stalled command. Use short probe deadlines, report failures per host and make retry waits interruptible. Bound `arp`, `diskutil`, notification and destination-test subprocesses too. Test one stalled host alongside a ready card.
-
-20. **Shutdown can wait for an entire publication pass.** `baccy/watch.py` sets an event, but local candidate and publication loops do not check it between files. `BackupLock` also waits indefinitely on blocking flock. Keep the existing publication-before-archive lock order, make watcher waits cancellable and check stop between operations. Test termination while another process holds a lock and during a multi-file upload. No circular lock acquisition was identified.
-
-21. **Descriptor leaks accumulate on disappearing files.** `baccy/copy.py` creates a temporary descriptor before opening the source. Failure in `_open_source` precedes both snapshot helpers' cleanup, and the append path opens its input before taking ownership of the output descriptor. Unlinking the temporary name leaves the descriptor open. Establish ownership immediately and test repeated source-open failures under a low descriptor limit.
-
-22. **Malformed input can terminate watch.** `baccy/network.py:_recs_files` converts unchecked numeric fields and later indexes the first path component. `baccy/match.py` accepts expressions such as `duration > "60"` that can raise during evaluation. The watcher catches only OS errors. Reject malformed listings per host and report incompatible rules with their names, keeping unrelated sources live. Test an empty path, bad size and incompatible comparison.
-
-23. **Concurrent installs can remove each other's environments.** `baccy/application.py` builds directly under the numeric releases directory. Pruning keeps only the current installer's two known releases. Another installer can be building or activating a third. Serialize installation through rollback and pruning. Test two overlapping installs and a failed replacement with an existing running release.
-
-## P1 · Additional publication and service failures
-
-24. **A completed upload can be credited to a different file revision.** `baccy/upload.py:_materialize_and_upload` stats the source after encoding and transfer, then pairs that metadata with the earlier plan's digest. Replace the source while the transfer is in progress and the next pass can reuse the old digest for the new bytes. Keep the planned revision through completion and defer if it changed. Test by replacing the file inside a simulated transfer.
-
-25. **Reused destination metadata can mask damage.** `baccy/copy.py:_matches_catalog` and its network counterpart check destination size alone. Replace a backup with a same-size file or a link to one and the next pass still reports unchanged. Reject links and validate the destination against its recorded revision or digest when the archive entry changes. Keep this separate from source mtime checks because the two files can legitimately have different timestamps.
-
-26. **Interrupted SSH uploads can damage a published file.** `baccy/upload.py:_upload_ssh` sends scp directly to the final name. Readers can encounter a partial file and interruption can destroy the last complete version. Transfer to a unique sibling, check completion and rename remotely. Interrupt a replacement halfway and verify the original remains readable.
-
-27. **Relative configuration paths depend on the caller's working directory.** `baccy/service_cli.py:95` passes the supplied path directly into daemon arguments. `baccy/cli.py:_daemon_config` later reads that path back. Installing from a checkout with the quick-start relative path can fail when launchd or another CLI invocation starts elsewhere. Resolve the configuration at installation and test a change of working directory between install and lookup.
-
-28. **A missing explicit configuration can start an unintended backup.** `baccy/config.py:load_or_default` selects defaults when the path equals the default location, even if supplied explicitly or recorded by an installed service. Removing that file can switch the next launch to automatic discovery and the default archive. Preserve the distinction between an omitted configuration and a required path. Test a deleted daemon configuration and an explicit missing default path.
-
-29. **A destination listing can silently omit failed sessions.** `baccy/listing.py:list_present_uploads` discards every planning result except `would_upload`. An unreadable journal can yield a successful empty inventory. Report failures alongside valid rows and distinguish an incomplete inventory in the exit status. Test one valid session and one malformed journal.
-
-## P2 · Cost, duplication and naming
-
-30. **Every network poll repeats all local work.** `baccy/watch.py` caps the whole pass delay at ten seconds despite the 60-second default. `baccy/backup.py` invokes publication even with no upload rules. Separate discovery cadence from local polling and skip publication when disabled. Measure an idle archive, a newly attached card and an explicit wake-up.
-
-31. **Repeated scans can defeat the hash cache.** `baccy/upload_plan.py` retains 16,384 revisions. A sorted scan of 16,385 uncatalogued files can evict each next entry before reuse. Planning also hashes files before discovering target collisions. Resolve collisions first and retain verified hashes by source revision independently of publication success. Measure bytes read across two passes just above the cache limit.
-
-32. **Large scans multiply memory and CPU costs.** `baccy/recs_monitor.py:run` reads entire captures into memory. `baccy/network.py` splits and slices the complete listing, then retains all remote files and results. `baccy/upload.py` keeps a parallel session-root list per artifact. Stream listing records from the existing temporary file, retain only collision and planning state needed for the pass, and derive the root from each plan. Measure peak memory on a large card. These are allocation and lifetime concerns. No native pointer or buffer defect was identified in the Python sources.
-
-33. **Consolidate repeated decisions.** In `baccy/copy.py`, share preview and copy eligibility, descriptor ownership and snapshot streaming while preserving JSONL growth rules. Reuse its SHA-256 reader in upload planning. In `baccy/upload.py` separate transport operations from planning and publication policy. Consolidate S3 key construction and missing-object handling across upload, listing and rename. Reuse the MP3 target calculation in OpenLoop preparation.
-
-34. **Clarify names that hide different contracts.** `source_hash` can be a path, `Segment.frame_count` can represent a timeline position, and `Catalog.staging` temporarily releases the archive lock. Name each for what callers may rely on. Rename `server_test.py` to `destination_checks.py` to distinguish production code from tests. Remove unused subprocess-style parameters from `RecsMonitor.run` when narrowing its caller interface. Rename the CLI's `globals` variable to `global_args`.
-
-35. **Keep recorder parsing consistent.** Compare `baccy/upload_plan.py:_audio_stream_parts` with `../recs/recs/recording/session_record.py:199`. They disagree on legacy IDs and canonical escaping. Share contract fixtures covering both forms before consolidating the parser. Keep baccy's standalone installation usable. The checkout already depends on a sibling reccy directory, and `pyproject.toml` still declares it editable.
-
-## P2 · User documentation
-
-36. **Correct remote-access promises.** README lines 106, 178–180 and 431–435 conflict with automatic SSH discovery, dry-run probing and publication. State which commands contact hosts, which write data and what disabling removable discovery actually controls. Remove the obsolete version-one section.
-
-37. **Give working sync and installation examples.** README lines 221–246 show bare directory sync even though daemon mode rejects directories. Show explicit configuration for foreground reconciliation, explain the daemon request's actual behavior until fixed, and state that dry-run lists candidates without remote verification. Mention the sibling reccy checkout needed to build an installed release. Replace the Linux sample archive path in `doc/sample-config.toml` with the macOS default by omitting the override.
-
-38. **Explain publication choices users can observe.** README lines 121–142 omit named main/master precedence, flattened MP3 names, path normalization and the fact that player fields are always unset. Show one real source-to-target example and what to do about ambiguous main devices or a collision. Describe zero-frame handling accurately. The warning says those records are ignored even though the planner returns them.
-
-39. **Shorten recovery guidance.** README lines 381–429 claim journals are never rewritten and files are staged beside their destinations. Rename rewrites journals and ordinary copies stage under the backup root. Replace lock and temporary-file internals with restore paths, overwrite behavior, interrupted-rename recovery and how to confirm a pass completed. Keep `doc/index.md` as a short quick start linking to that guidance.
+Local tests use synthetic files, recorder fixtures and simulated transports.
+The 16,385-entry network test used 81 MiB peak resident memory including pytest.
+A separate two-pass regression checked that unchanged revisions cause no second
+hash reads above the previous cache limit. Live SSH, S3, launchd, removable
+media and production CPU usage were not exercised.
