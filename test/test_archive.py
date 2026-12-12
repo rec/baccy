@@ -152,6 +152,49 @@ def test_bad_payload_never_publishes_restore(tmp_path: Path, altered: bool) -> N
     assert not destination.exists()
 
 
+def test_unknown_version_preserves_evidence_without_following_events(
+    tmp_path: Path,
+) -> None:
+    manifest = _manifest(tmp_path, 'session', 'take')
+    take = tmp_path / 'take'
+    take.mkdir()
+    raw = (
+        b'{"type":"header","version":6,"continued_at":"unknown-format"}\n'
+        b'{"type":"new_media","path":"new-take"}\n{"type":"footer"}\n'
+    )
+    (take / 'session-record.jsonl').write_bytes(raw)
+    (take / 'new-take').write_bytes(b'future')
+    package = tmp_path / 'show'
+    destination = tmp_path / 'restored'
+    assert main(['archive', 'create', str(package), str(manifest)]) == 3
+    assert main(['archive', 'verify', str(package)]) == 3
+    assert main(['archive', 'restore', str(package), str(destination)]) == 3
+    assert (destination / '1/take/session-record.jsonl').read_bytes() == raw
+    assert not (destination / '1/take/new-take').exists()
+    (package / '1/take/session-record.jsonl').write_bytes(raw + b'changed')
+    assert main(['archive', 'verify', str(package)]) == 1
+
+
+@pytest.mark.parametrize(
+    'header', ['{"type":"import"}', '{"type":"header","version":3}']
+)
+def test_legacy_journal_uses_stored_frame_count(tmp_path: Path, header: str) -> None:
+    manifest = _manifest(tmp_path, 'session', 'take')
+    take = tmp_path / 'take'
+    take.mkdir()
+    (take / 'session-record.jsonl').write_text(
+        header + '\n'
+        '{"type":"file_started","stream_id":"audio:a","path":"clip"}\n'
+        '{"type":"file_finished","stream_id":"audio:a","path":"clip","frame_count":1}\n'
+        '{"type":"footer"}\n'
+    )
+    (take / 'clip').write_bytes(b'a')
+    package = tmp_path / 'show'
+    assert not archive.create(package, [manifest]).incomplete
+    assert not archive.verify(package).incomplete
+    assert (package / '1/take/clip').read_bytes() == b'a'
+
+
 def test_interrupted_recording_is_evidence(tmp_path: Path) -> None:
     manifest = _manifest(tmp_path, 'session', 'take')
     take = tmp_path / 'take'

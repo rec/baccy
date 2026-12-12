@@ -29,6 +29,10 @@ Include the following as needed.
 
 - `session` includes the index, journal and referenced media. List extra
   files separately. Preserve crashed sessions from a stationary copy.
+  baccy reads version 3, 4 and 5 journals and unversioned imports. For
+  other versions it saves the raw journal and reports incomplete coverage
+  (exit 3). It cannot follow media or continuations from those events.
+  Keep the original session until a reader understands that version.
 - `score` includes a uFor TOML or JSON score, its relative score references
   and local assets. List selector targets as scores too. The host name is
   the library name. Use resolved scores and local media for offline replay.

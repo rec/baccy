@@ -260,8 +260,13 @@ class Performance:
                     if kind not in {'header', 'import'}:
                         raise ValueError(f'missing header: {path}')
                     version = record.get('version')
-                    if type(version) is not int:
+                    if 'version' in record and type(version) is not int:
                         raise ValueError(f'invalid journal version: {path}')
+                    if journal.journal_format(kind, version) == 'unsupported':
+                        self.partial.add(
+                            f'{path}: unsupported {kind} version {version}'
+                        )
+                        return
                 if kind == 'footer':
                     footer = True
                 for field in ('continued_from', 'continued_at'):
