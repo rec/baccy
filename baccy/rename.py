@@ -5,7 +5,6 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
 from pydantic import BaseModel, Field
 from reccy.paths import legal_url_path
@@ -13,7 +12,14 @@ from reccy.paths import legal_url_path
 from .backup import BackupLock
 from .catalog import append_event
 from .models import S3Destination, Settings
-from .s3 import s3_client, s3_endpoint_url, s3_transfer_config
+from .s3 import (
+    head_object,
+    object_hash,
+    object_key,
+    s3_client,
+    s3_endpoint_url,
+    s3_transfer_config,
+)
 from .upload_plan import planned_source_uploads
 
 
@@ -30,12 +36,18 @@ class RenameFile(BaseModel, frozen=True):
     targets: list[RemoteRename]
 
 
+class ObjectRevision(BaseModel, frozen=True):
+    etag: str
+    version: str | None
+
+
 class RenameProgress(BaseModel, frozen=True):
     pattern: str
     replacement: str
     regular_expression: bool
     files: list[RenameFile]
-    copied: list[int] = Field(default_factory=list)
+    originals: list[ObjectRevision]
+    copied: dict[int, ObjectRevision] = Field(default_factory=dict)
     renamed: list[str] = Field(default_factory=list)
     journals: list[str] = Field(default_factory=list)
     deleted: list[int] = Field(default_factory=list)
@@ -66,16 +78,13 @@ def renamed_files(
             continue
         source = plan.session / plan.segment.path
         new_path = source.with_name(name)
-        prefix = plan.destination.prefix
         destination = plan.destination.model_copy(
             update={'endpoint_url': s3_endpoint_url(plan.destination)}
         )
         target = RemoteRename(
             destination=destination,
-            source_key='/'.join(p for p in (prefix, plan.target.as_posix()) if p),
-            replacement_key='/'.join(
-                p for p in (prefix, legal_url_path(new_path).as_posix()) if p
-            ),
+            source_key=object_key(plan.destination, plan.target),
+            replacement_key=object_key(plan.destination, legal_url_path(new_path)),
         )
         value = values.get(source)
         if value is None:
@@ -108,7 +117,7 @@ def rename_files(
         if progress is None:
             _validate_files(root, files)
             try:
-                _validate_remote_targets(root, files)
+                originals = _validate_remote_targets(root, files)
             except (BotoCoreError, ClientError, ValueError) as error:
                 _log(settings.backup_root, {'error': str(error)})
                 return False
@@ -117,6 +126,7 @@ def rename_files(
                 replacement=replacement,
                 regular_expression=regular_expression,
                 files=files,
+                originals=originals,
             )
             _write_progress(settings.backup_root, progress)
             _log(settings.backup_root, {'pattern': pattern, 'replacement': replacement})
@@ -143,12 +153,16 @@ def _finish_rename(backup_root: Path, progress: RenameProgress) -> None:
             continue
         _log(backup_root, {'s3': f's3:{target.destination.bucket}/{target.source_key}'})
         client = s3_client(target.destination)
-        old = _head(client, target.destination.bucket, target.source_key)
-        new = _head(client, target.destination.bucket, target.replacement_key)
+        old = head_object(client, target.destination.bucket, target.source_key)
+        new = head_object(client, target.destination.bucket, target.replacement_key)
         if old is None:
             raise ValueError(f'S3 source is missing: {target.source_key}')
+        original = progress.originals[index]
+        if _revision(old) != original:
+            raise ValueError(f'S3 source changed: {target.source_key}')
         if new is None:
             client.copy(
+                ExtraArgs={'CopySourceIfMatch': original.etag},
                 Bucket=target.destination.bucket,
                 Key=target.replacement_key,
                 CopySource={
@@ -157,10 +171,19 @@ def _finish_rename(backup_root: Path, progress: RenameProgress) -> None:
                 },
                 Config=s3_transfer_config(target.destination),
             )
-            new = _head(client, target.destination.bucket, target.replacement_key)
-        if new is None or not _same_object(old, new):
+            new = head_object(client, target.destination.bucket, target.replacement_key)
+        if new is None or old.get('ContentLength') != new.get('ContentLength'):
             raise ValueError(f'S3 copy could not be verified: {target.replacement_key}')
-        progress = progress.model_copy(update={'copied': [*progress.copied, index]})
+        revision = _revision(new)
+        if original.etag != revision.etag and (
+            (digest := object_hash(client, target.destination, target.source_key))
+            is None
+            or digest != object_hash(client, target.destination, target.replacement_key)
+        ):
+            raise ValueError(f'S3 copy could not be verified: {target.replacement_key}')
+        progress = progress.model_copy(
+            update={'copied': progress.copied | {index: revision}}
+        )
         _write_progress(backup_root, progress)
         _log(backup_root, {'ok': True})
     for value in progress.files:
@@ -190,11 +213,18 @@ def _finish_rename(backup_root: Path, progress: RenameProgress) -> None:
         if index in progress.deleted:
             continue
         client = s3_client(target.destination)
-        if _head(client, target.destination.bucket, target.replacement_key) is None:
-            raise ValueError(f'S3 replacement is missing: {target.replacement_key}')
-        if _head(client, target.destination.bucket, target.source_key) is not None:
+        new = head_object(client, target.destination.bucket, target.replacement_key)
+        if new is None or _revision(new) != progress.copied[index]:
+            raise ValueError(f'S3 replacement changed: {target.replacement_key}')
+        old = head_object(client, target.destination.bucket, target.source_key)
+        if old is not None:
+            original = progress.originals[index]
+            if _revision(old) != original:
+                raise ValueError(f'S3 source changed: {target.source_key}')
             client.delete_object(
-                Bucket=target.destination.bucket, Key=target.source_key
+                Bucket=target.destination.bucket,
+                Key=target.source_key,
+                IfMatch=original.etag,
             )
         progress = progress.model_copy(update={'deleted': [*progress.deleted, index]})
         _write_progress(backup_root, progress)
@@ -226,7 +256,10 @@ def _validate_files(root: Path, files: list[RenameFile]) -> None:
             raise ValueError(f'session does not name the file: {value.source}')
 
 
-def _validate_remote_targets(root: Path, files: list[RenameFile]) -> None:
+def _validate_remote_targets(
+    root: Path, files: list[RenameFile]
+) -> list[ObjectRevision]:
+    revisions: list[ObjectRevision] = []
     targets = [
         (target.destination.bucket, target.replacement_key)
         for value in files
@@ -238,44 +271,31 @@ def _validate_remote_targets(root: Path, files: list[RenameFile]) -> None:
         local_size = (root / value.source).stat().st_size
         for target in value.targets:
             client = s3_client(target.destination)
-            source = _head(client, target.destination.bucket, target.source_key)
+            source = head_object(client, target.destination.bucket, target.source_key)
             if source is None:
                 raise ValueError(f'S3 source is missing: {target.source_key}')
+            revisions.append(_revision(source))
             if source.get('ContentLength') != local_size:
                 raise ValueError(
                     f'S3 source size differs from local file: {target.source_key}'
                 )
             if (
-                _head(client, target.destination.bucket, target.replacement_key)
+                head_object(client, target.destination.bucket, target.replacement_key)
                 is not None
             ):
                 raise ValueError(
                     f'S3 replacement already exists: {target.replacement_key}'
                 )
+    return revisions
 
 
-def _head(client: BaseClient, bucket: str, key: str) -> dict[str, object] | None:
-    try:
-        return client.head_object(Bucket=bucket, Key=key)
-    except ClientError as error:
-        if error.response['Error'].get('Code') in {'404', 'NoSuchKey', 'NotFound'}:
-            return None
-        raise
-
-
-def _same_object(old: dict[str, object], new: dict[str, object]) -> bool:
-    if old.get('ContentLength') != new.get('ContentLength'):
-        return False
-    old_metadata = old.get('Metadata')
-    new_metadata = new.get('Metadata')
-    old_identity = (
-        old_metadata.get('baccy-identity') if isinstance(old_metadata, dict) else None
-    )
-    new_identity = (
-        new_metadata.get('baccy-identity') if isinstance(new_metadata, dict) else None
-    )
-    return (old_identity is not None and old_identity == new_identity) or (
-        old.get('ETag') is not None and old.get('ETag') == new.get('ETag')
+def _revision(metadata: dict[str, object]) -> ObjectRevision:
+    etag = metadata.get('ETag')
+    if not isinstance(etag, str) or not etag:
+        raise ValueError('S3 object has no ETag')
+    version = metadata.get('VersionId')
+    return ObjectRevision(
+        etag=etag, version=version if isinstance(version, str) else None
     )
 
 

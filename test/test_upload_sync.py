@@ -34,7 +34,7 @@ def test_sync_uses_remote_names_without_hashing_sources(
         }
     )
     monkeypatch.setattr(
-        'baccy.upload._remote_targets',
+        'baccy.transport.remote_targets',
         lambda destination: {'concert/2026/09/24/20-00-00/audio.flac': 5},
     )
     monkeypatch.setattr(
@@ -49,17 +49,17 @@ def test_sync_uses_remote_names_without_hashing_sources(
     monkeypatch.undo()
 
     monkeypatch.setattr(
-        'baccy.upload._remote_targets',
+        'baccy.transport.remote_targets',
         lambda destination: {'concert/2026/09/24/20-00-00/audio.flac': 3},
     )
-    monkeypatch.setattr('baccy.upload._upload', lambda plan, path: True)
+    monkeypatch.setattr('baccy.transport.upload', lambda plan, path: True)
 
     mismatched = sync([Path('concert')], settings)
 
     assert mismatched.uploaded == 1
 
     monkeypatch.setattr(
-        'baccy.upload._remote_targets',
+        'baccy.transport.remote_targets',
         lambda destination: pytest.fail('dry-run sync must not contact destinations'),
     )
 

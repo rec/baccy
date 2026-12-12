@@ -63,7 +63,7 @@ def test_upload_reports_every_missing_source_before_contacting_destinations(
         }
     )
     monkeypatch.setattr(
-        'baccy.upload._upload',
+        'baccy.transport.upload',
         lambda plan, path: pytest.fail('preflight must not upload'),
     )
 
@@ -86,7 +86,7 @@ def test_unchanged_publication_reuses_recorded_source_hash(
     session = root / 'project' / 'session'
     _session(session, 'audio.flac')
     (session / 'audio.flac').write_bytes(b'audio')
-    monkeypatch.setattr('baccy.upload._upload', lambda plan, path: True)
+    monkeypatch.setattr('baccy.transport.upload', lambda plan, path: True)
     settings = _settings(tmp_path)
     source = _source(root)
 
@@ -151,7 +151,7 @@ def test_import_can_commit_during_encoding_and_upload(
 
     monkeypatch.setattr('baccy.backup.NetworkDiscovery.discover', lambda self: [])
     monkeypatch.setattr('baccy.upload.subprocess.run', encode)
-    monkeypatch.setattr('baccy.upload._upload', transfer)
+    monkeypatch.setattr('baccy.transport.upload', transfer)
     monkeypatch.setattr('baccy.catalog._COMPACT_AFTER', 1)
 
     assert run_backup(settings).uploaded == 1
@@ -171,7 +171,7 @@ def test_missing_source_does_not_block_another_session(
     _session(present, 'present.flac')
     (present / 'present.flac').write_bytes(b'audio')
     settings = _settings(tmp_path)
-    monkeypatch.setattr('baccy.upload._upload', lambda plan, path: True)
+    monkeypatch.setattr('baccy.transport.upload', lambda plan, path: True)
 
     results = publish_sessions([_source(root)], settings, dry_run=False)
 
@@ -203,7 +203,7 @@ def test_upload_rejects_collisions_between_sessions(
         }
     )
     monkeypatch.setattr(
-        'baccy.upload._upload', lambda plan, path: pytest.fail('colliding upload')
+        'baccy.transport.upload', lambda plan, path: pytest.fail('colliding upload')
     )
 
     results = publish_sessions([_source(root)], settings, dry_run=True, sync=True)
@@ -254,8 +254,7 @@ def test_landing_pages_in_separate_directories_upload_independently(
         _settings(tmp_path).model_dump()
         | {'landing_pages': [{'upload': 'archive', 'destination': 's3:archive'}]}
     )
-    monkeypatch.setattr('baccy.upload._upload', lambda plan, path: True)
-    monkeypatch.setattr('baccy.upload._upload_landing_page', lambda plan, path: True)
+    monkeypatch.setattr('baccy.transport.upload', lambda plan, path: True)
 
     results = publish_sessions([_source(root)], settings, dry_run=False)
 
@@ -300,11 +299,12 @@ def test_page_republishes_when_template_reverts(
         _settings(tmp_path).model_dump()
         | {'landing_pages': [{'upload': 'archive', 'destination': 's3:archive'}]}
     )
-    monkeypatch.setattr('baccy.upload._upload', lambda plan, path: True)
     pages: list[str] = []
     monkeypatch.setattr(
-        'baccy.upload._upload_landing_page',
-        lambda plan, path: pages.append(path.read_text()) or True,
+        'baccy.transport.upload',
+        lambda plan, path: (
+            path.suffix != '.html' or pages.append(path.read_text()) or True
+        ),
     )
     for template in ('first', 'second', 'first'):
         monkeypatch.setattr(
@@ -329,11 +329,7 @@ def test_landing_page_waits_for_failed_audio_upload(
     def failed_upload(plan: object, path: Path) -> bool:
         raise OSError('upload failed')
 
-    monkeypatch.setattr('baccy.upload._upload', failed_upload)
-    monkeypatch.setattr(
-        'baccy.upload._upload_landing_page',
-        lambda plan, path: pytest.fail('landing page must be deferred'),
-    )
+    monkeypatch.setattr('baccy.transport.upload', failed_upload)
 
     results = publish_sessions([_source(root)], settings, dry_run=False)
 
@@ -348,7 +344,7 @@ def test_upload_reports_failed_catalog_write_after_remote_success(
     session = root / 'project' / 'session'
     _session(session, 'audio.flac')
     (session / 'audio.flac').write_bytes(b'audio')
-    monkeypatch.setattr('baccy.upload._upload', lambda plan, path: True)
+    monkeypatch.setattr('baccy.transport.upload', lambda plan, path: True)
 
     def failed_append(self: Catalog, value: dict[str, object]) -> None:
         raise OSError('catalog unavailable')
@@ -428,7 +424,7 @@ def test_failed_remote_listing_does_not_block_another_destination(
             raise OSError('remote listing failed')
         return {'project/session/audio.flac': 5}
 
-    monkeypatch.setattr('baccy.upload._remote_targets', targets)
+    monkeypatch.setattr('baccy.transport.remote_targets', targets)
 
     results = publish_sessions([_source(root)], settings, dry_run=False, sync=True)
 
@@ -462,7 +458,7 @@ def test_ssh_listing_failure_is_not_treated_as_an_empty_server(
         ),
     )
     monkeypatch.setattr(
-        'baccy.upload._upload', lambda plan, path: pytest.fail('must not upload')
+        'baccy.transport.upload', lambda plan, path: pytest.fail('must not upload')
     )
 
     results = publish_sessions([_source(root)], settings, dry_run=False, sync=True)
@@ -517,9 +513,9 @@ def test_s3_sync_uses_recorded_identity_without_downloading(
             }
 
     client = FakeS3()
-    monkeypatch.setattr('baccy.upload.s3_client', lambda destination: client)
+    monkeypatch.setattr('baccy.s3.s3_client', lambda destination: client)
     monkeypatch.setattr(
-        'baccy.upload._remote_targets',
+        'baccy.transport.remote_targets',
         lambda destination: {'project/session/audio.flac': 5},
     )
     source = _source(root)
@@ -562,9 +558,9 @@ def test_sync_regenerates_flac_after_source_change(
         Path(command[-1]).write_bytes(Path(command[3]).read_bytes())
 
     monkeypatch.setattr('baccy.upload.subprocess.run', encode)
-    monkeypatch.setattr('baccy.upload._remote_targets', lambda destination: {})
+    monkeypatch.setattr('baccy.transport.remote_targets', lambda destination: {})
     monkeypatch.setattr(
-        'baccy.upload._upload',
+        'baccy.transport.upload',
         lambda plan, path: transfers.append(path.read_bytes()) or True,
     )
     for data in (b'first', b'other', b'first'):
@@ -594,7 +590,7 @@ def test_source_replaced_during_transfer_is_retried(
         transfers.append(path.read_bytes())
         return True
 
-    monkeypatch.setattr('baccy.upload._upload', transfer)
+    monkeypatch.setattr('baccy.transport.upload', transfer)
     assert [
         publish_sessions([_source(root)], _settings(tmp_path), False)[0].status
         for _ in range(2)
@@ -652,16 +648,16 @@ def test_verified_sync_detects_same_size_remote_change(
     (session / 'audio.flac').write_bytes(b'audio')
     settings = _settings(tmp_path)
     monkeypatch.setattr(
-        'baccy.upload._remote_targets',
+        'baccy.transport.remote_targets',
         lambda destination: {'project/session/audio.flac': 5},
     )
     uploads: list[Path] = []
     monkeypatch.setattr(
-        'baccy.upload._upload',
+        'baccy.transport.upload',
         lambda plan, path: uploads.append(path) or True,
     )
     monkeypatch.setattr(
-        'baccy.upload._remote_hash',
+        'baccy.transport.remote_hash',
         lambda destination, target: (
             hashlib.sha256(b'audio').hexdigest() if uploads else '0' * 64
         ),
@@ -684,7 +680,7 @@ def test_verified_sync_accepts_matching_remote_content(
     (session / 'audio.flac').write_bytes(b'audio')
     settings = _settings(tmp_path)
     monkeypatch.setattr(
-        'baccy.upload._remote_targets',
+        'baccy.transport.remote_targets',
         lambda destination: {'project/session/audio.flac': 5},
     )
 
@@ -704,9 +700,9 @@ def test_verified_sync_accepts_matching_remote_content(
             assert (Bucket, Key) == ('archive', 'project/session/audio.flac')
             return {'Body': body}
 
-    monkeypatch.setattr('baccy.upload.s3_client', lambda destination: Client())
+    monkeypatch.setattr('baccy.s3.s3_client', lambda destination: Client())
     monkeypatch.setattr(
-        'baccy.upload._upload', lambda plan, path: pytest.fail('must not upload')
+        'baccy.transport.upload', lambda plan, path: pytest.fail('must not upload')
     )
 
     results = publish_sessions(

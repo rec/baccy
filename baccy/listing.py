@@ -5,17 +5,16 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from botocore.exceptions import ClientError
-
 from . import models
-from .s3 import s3_client
+from .s3 import head_object, object_key, s3_client
 from .ssh import SSH_OPTIONS
 from .upload import publish_sessions
 
 _COMMAND_TIMEOUT_SECONDS = 4 * 60 * 60
 
 
-def list_present_uploads(settings: models.Settings) -> list[str]:
+def list_present_uploads(settings: models.Settings) -> tuple[list[str], list[str]]:
+    failures: list[str] = []
     print('Planning possible uploads...', file=sys.stderr, flush=True)
     s3_files: dict[str, tuple[models.S3Destination, list[tuple[str, Path]]]] = {}
     ssh_files: dict[str, tuple[models.SshDestination, list[tuple[str, Path]]]] = {}
@@ -25,6 +24,8 @@ def list_present_uploads(settings: models.Settings) -> list[str]:
             or result.destination is None
             or result.relative_path is None
         ):
+            path = result.relative_path or result.source
+            failures.append(f'{path}: {result.detail or result.status}')
             continue
         destination = models.parse_destination(
             result.destination, settings.s3_max_bandwidth
@@ -67,7 +68,7 @@ def list_present_uploads(settings: models.Settings) -> list[str]:
         f'{path:<{width}}  {_time(modified)}  {_size(size)}'
         for path, modified, size, _ in sorted(values)
     ]
-    return [*rows, '', *_summary(values)]
+    return [*rows, '', *_summary(values)], failures
 
 
 def _planned_uploads(settings: models.Settings) -> list[models.FileResult]:
@@ -144,20 +145,14 @@ def _ssh_stat(index: int, path: str) -> str:
 def _s3_files(
     destination: models.S3Destination, targets: list[Path]
 ) -> dict[str, tuple[datetime, int]]:
-    keys = [
-        '/'.join(part for part in (destination.prefix, target.as_posix()) if part)
-        for target in targets
-    ]
+    keys = [object_key(destination, target) for target in targets]
     values: dict[str, tuple[datetime, int]] = {}
     client = s3_client(destination)
 
     def metadata(key: str) -> tuple[str, datetime, int] | None:
-        try:
-            value = client.head_object(Bucket=destination.bucket, Key=key)
-        except ClientError as error:
-            if error.response['Error'].get('Code') in {'404', 'NoSuchKey', 'NotFound'}:
-                return None
-            raise
+        value = head_object(client, destination.bucket, key)
+        if value is None:
+            return None
         modified = value.get('LastModified')
         size = value.get('ContentLength')
         if isinstance(modified, datetime) and isinstance(size, int):

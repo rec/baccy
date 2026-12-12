@@ -83,7 +83,7 @@ def test_landing_page_upload_uses_default_template_and_mp3_urls(
         return subprocess.CompletedProcess(command, 0, b'', b'')
 
     monkeypatch.setattr('baccy.upload.subprocess.run', encode)
-    monkeypatch.setattr('baccy.upload._run', lambda command: None)
+    monkeypatch.setattr('baccy.transport._run', lambda command: None)
 
     results = publish_sessions([source], settings, dry_run=False)
 

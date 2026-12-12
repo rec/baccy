@@ -48,7 +48,9 @@ def test_list_present_uploads_lists_existing_planned_uploads(
     )
     monkeypatch.setattr('baccy.listing._ssh_files', lambda destination, targets: {})
 
-    assert list_present_uploads(settings) == [
+    rows, failures = list_present_uploads(settings)
+    assert not failures
+    assert rows == [
         's3:audio/totm/a.flac          Sat Sep 26 10:40:08 CEST 2026  53M',
         's3:audio/totm/recording.flac  Sat Sep 26 10:40:08 CEST 2026  53M',
         '',
@@ -80,7 +82,8 @@ def test_list_shows_s3_prefix_in_remote_path(monkeypatch: MonkeyPatch) -> None:
         lambda destination, targets: {'totm/a.flac': (modified, 5)},
     )
 
-    rows = list_present_uploads(models.Settings())
+    rows, failures = list_present_uploads(models.Settings())
+    assert not failures
 
     assert rows[0].startswith('s3:audio/archive/totm/a.flac  ')
 
@@ -137,7 +140,12 @@ def test_list_present_uploads_does_not_hash_audio(
     )
     monkeypatch.setattr('baccy.listing._s3_files', lambda destination, targets: {})
 
-    assert list_present_uploads(settings) == [
+    broken = settings.backup_root / 'audio/broken/session/session-record.jsonl'
+    broken.parent.mkdir(parents=True)
+    broken.write_text('broken\n')
+    rows, failures = list_present_uploads(settings)
+    assert len(failures) == 1 and 'broken/session' in failures[0]
+    assert rows == [
         '',
         'Summary',
         'Files: 0',

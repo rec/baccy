@@ -281,7 +281,7 @@ def _list(command: ListCommand, config: Path, dry_run: bool) -> int:
         print('--dry-run is not supported for list', file=sys.stderr)
         return 2
     try:
-        rows = list_present_uploads(load_or_default(config))
+        rows, failures = list_present_uploads(load_or_default(config))
     except (
         BotoCoreError,
         ClientError,
@@ -292,7 +292,9 @@ def _list(command: ListCommand, config: Path, dry_run: bool) -> int:
         print(f'could not list uploads: {error}', file=sys.stderr)
         return 1
     print('\n'.join(rows))
-    return 0
+    for failure in failures:
+        print(f'incomplete inventory: {failure}', file=sys.stderr)
+    return int(bool(failures))
 
 
 def _rename(command: RenameCommand, config: Path, dry_run: bool) -> int:

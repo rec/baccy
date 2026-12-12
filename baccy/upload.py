@@ -1,12 +1,9 @@
 import hashlib
 import json
 import logging
-import re
-import shlex
 import shutil
 import subprocess
 import tempfile
-import time
 from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -15,13 +12,11 @@ from threading import Event
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from . import models, upload_plan
+from . import models, transport, upload_plan
 from .catalog import Catalog
 from .copy import sha256
 from .match import MatchExpression
 from .recs import open_session_file
-from .s3 import s3_client, s3_transfer_config
-from .ssh import SSH_OPTIONS
 
 _COMMAND_TIMEOUT_SECONDS = 4 * 60 * 60
 _LOGGER = logging.getLogger(__name__)
@@ -257,16 +252,19 @@ def _materialize_and_upload_landing_page(
     if sync:
         with catalog.without_archive_lock():
             if destination_id not in remote_targets:
-                remote_targets[destination_id] = _remote_targets(plan.destination)
+                remote_targets[destination_id] = transport.remote_targets(
+                    plan.destination
+                )
             remote_size = remote_targets[destination_id].get(plan.target.as_posix())
             metadata_matches = remote_size == len(plan.content.encode()) and (
                 not isinstance(plan.destination, models.S3Destination)
-                or _remote_s3_identity(plan.destination, plan.target) == plan.identity
+                or transport.remote_s3_identity(plan.destination, plan.target)
+                == plan.identity
             )
             if metadata_matches and verify:
-                metadata_matches = _remote_hash(plan.destination, plan.target) == (
-                    hashlib.sha256(plan.content.encode()).hexdigest()
-                )
+                metadata_matches = transport.remote_hash(
+                    plan.destination, plan.target
+                ) == (hashlib.sha256(plan.content.encode()).hexdigest())
         if metadata_matches:
             return [_landing_page_result(plan, 'unchanged')]
     elif (
@@ -278,8 +276,10 @@ def _materialize_and_upload_landing_page(
     path = _materialize_landing_page(plan, catalog.path.parent)
     try:
         with catalog.without_archive_lock():
-            uploaded = _upload_landing_page(plan, path)
-            if verify and _remote_hash(plan.destination, plan.target) != sha256(path):
+            uploaded = transport.upload(plan, path)
+            if verify and transport.remote_hash(
+                plan.destination, plan.target
+            ) != sha256(path):
                 raise OSError('uploaded page checksum mismatch')
     except (BotoCoreError, ClientError, OSError, subprocess.SubprocessError) as error:
         return [_landing_page_result(plan, 'failed', str(error))]
@@ -331,13 +331,6 @@ def _materialize_landing_page(
     return output
 
 
-def _upload_landing_page(plan: upload_plan.LandingPagePlan, path: Path) -> bool:
-    if isinstance(plan.destination, models.SshDestination):
-        _upload_ssh(path, plan.target, plan.destination)
-        return True
-    return _upload_s3(path, plan.target, plan.destination, plan.identity)
-
-
 def _materialize_and_upload(
     plan: upload_plan.ArtifactPlan,
     catalog: Catalog,
@@ -365,7 +358,9 @@ def _materialize_and_upload(
     if sync:
         if destination_id not in remote_targets:
             with catalog.without_archive_lock():
-                remote_targets[destination_id] = _remote_targets(plan.destination)
+                remote_targets[destination_id] = transport.remote_targets(
+                    plan.destination
+                )
         targets = remote_targets[destination_id]
 
         expected_size = (
@@ -393,12 +388,12 @@ def _materialize_and_upload(
             and (record is not None)
         ):
             with catalog.without_archive_lock():
-                metadata_matches = _remote_s3_identity(
+                metadata_matches = transport.remote_s3_identity(
                     plan.destination, plan.target
                 ) == record.get('relative_path')
         if metadata_matches and verify:
             with _artifact(plan, catalog) as artifact, catalog.without_archive_lock():
-                metadata_matches = sha256(artifact) == _remote_hash(
+                metadata_matches = sha256(artifact) == transport.remote_hash(
                     plan.destination, plan.target
                 )
         if metadata_matches:
@@ -432,10 +427,10 @@ def _materialize_and_upload(
         with _artifact(plan, catalog) as artifact:
             artifact_size = artifact.stat().st_size
             with catalog.without_archive_lock():
-                uploaded = _upload(plan, artifact)
-                if verify and _remote_hash(plan.destination, plan.target) != sha256(
-                    artifact
-                ):
+                uploaded = transport.upload(plan, artifact)
+                if verify and transport.remote_hash(
+                    plan.destination, plan.target
+                ) != sha256(artifact):
                     raise OSError('uploaded audio checksum mismatch')
         if upload_plan.source_revision(plan) != revision:
             return [
@@ -552,165 +547,11 @@ def _materialize(
     return output
 
 
-def _upload(plan: upload_plan.ArtifactPlan, path: Path) -> bool:
-    if isinstance(plan.destination, models.SshDestination):
-        _upload_ssh(path, plan.target, plan.destination)
-        return True
-    else:
-        return _upload_s3(path, plan.target, plan.destination, plan.identity)
-
-
-def _upload_ssh(
-    path: Path,
-    target: PurePosixPath,
-    destination: models.SshDestination,
-) -> None:
-    host, base = destination.host, destination.root
-    remote_path = f'{base.rstrip("/")}/{target.as_posix()}'
-    directory = str(PurePosixPath(remote_path).parent)
-    _run(['ssh', *SSH_OPTIONS, host, f'mkdir -p {shlex.quote(directory)}'])
-    _run(['scp', *SSH_OPTIONS, str(path), f'{destination.scp_host}:{remote_path}'])
-
-
-def _upload_s3(
-    path: Path,
-    target: PurePosixPath,
-    destination: models.S3Destination,
-    identity: str,
-) -> bool:
-    client = s3_client(destination)
-    key = '/'.join(part for part in (destination.prefix, target.as_posix()) if part)
-    extra = {'Metadata': {'baccy-identity': identity}}
-    arguments = {'ExtraArgs': extra}
-    client.upload_file(
-        str(path),
-        destination.bucket,
-        key,
-        Config=s3_transfer_config(destination),
-        **arguments,
-    )
-    return True
-
-
-def _remote_s3_identity(
-    destination: models.S3Destination, target: PurePosixPath
-) -> str | None:
-    key = '/'.join(part for part in (destination.prefix, target.as_posix()) if part)
-    try:
-        value = s3_client(destination).head_object(Bucket=destination.bucket, Key=key)
-    except ClientError as error:
-        if error.response['Error'].get('Code') in {'404', 'NoSuchKey', 'NotFound'}:
-            return None
-        raise
-    identity = value.get('Metadata', {}).get('baccy-identity')
-    return identity if isinstance(identity, str) else None
-
-
-def _remote_hash(destination: models.Destination, target: PurePosixPath) -> str | None:
-    if isinstance(destination, models.SshDestination):
-        host, base = destination.host, destination.root
-        path = shlex.quote(f'{base.rstrip("/")}/{target.as_posix()}')
-        result = subprocess.run(
-            [
-                'ssh',
-                *SSH_OPTIONS,
-                host,
-                f'sha256sum -- {path} 2>/dev/null || shasum -a 256 -- {path}',
-            ],
-            capture_output=True,
-            check=False,
-            timeout=_COMMAND_TIMEOUT_SECONDS,
-        )
-        if result.returncode:
-            raise OSError(result.stderr.decode(errors='replace').strip())
-        fields = result.stdout.decode(errors='replace').split(maxsplit=1)
-        digest = fields[0] if fields else ''
-        if re.fullmatch(r'[0-9a-fA-F]{64}', digest) is None:
-            raise OSError('invalid SSH SHA-256 result')
-        return digest.lower()
-    key = '/'.join(part for part in (destination.prefix, target.as_posix()) if part)
-    try:
-        response = s3_client(destination).get_object(Bucket=destination.bucket, Key=key)
-    except ClientError as error:
-        if error.response['Error'].get('Code') in {'404', 'NoSuchKey', 'NotFound'}:
-            return None
-        raise
-    digest = hashlib.sha256()
-    body = response['Body']
-    started = time.monotonic()
-    transferred = 0
-    try:
-        for chunk in body.iter_chunks(chunk_size=1_048_576):
-            digest.update(chunk)
-            transferred += len(chunk)
-            if (
-                delay := transferred / destination.max_bandwidth
-                - (time.monotonic() - started)
-            ) > 0:
-                time.sleep(delay)
-    finally:
-        body.close()
-    return digest.hexdigest()
-
-
-def _run(command: list[str]) -> None:
-    result = subprocess.run(
-        command, capture_output=True, check=False, timeout=_COMMAND_TIMEOUT_SECONDS
-    )
-    if result.returncode:
-        raise OSError(result.stderr.decode(errors='replace').strip())
-
-
 def _display_destination(destination: models.Destination) -> str:
     if isinstance(destination, models.S3Destination):
         suffix = f'/{destination.prefix}' if destination.prefix else ''
         return f's3:{destination.bucket}{suffix}'
     return f'ssh:{destination.address}'
-
-
-def _remote_targets(destination: models.Destination) -> dict[str, int]:
-    if isinstance(destination, models.SshDestination):
-        host, base = destination.host, destination.root
-        result = subprocess.run(
-            [
-                'ssh',
-                *SSH_OPTIONS,
-                host,
-                f"find {shlex.quote(base)} -type f -exec sh -c '"
-                'for path do '
-                'size=$(stat -c %s "$path" 2>/dev/null || stat -f %z "$path") || exit; '
-                'printf "%s\\0%s\\0" "$path" "$size"; '
-                "done' sh {} +",
-            ],
-            capture_output=True,
-            check=False,
-            timeout=_COMMAND_TIMEOUT_SECONDS,
-        )
-        if result.returncode:
-            raise OSError(result.stderr.decode(errors='replace').strip())
-        prefix = f'{base.rstrip("/")}/'
-        fields = result.stdout.split(b'\0')
-        if fields.pop() != b'' or len(fields) % 2:
-            raise OSError('incomplete SSH remote listing')
-        try:
-            return {
-                path.decode(errors='surrogateescape').removeprefix(prefix): int(size)
-                for path, size in zip(fields[::2], fields[1::2], strict=True)
-                if path.decode(errors='surrogateescape').startswith(prefix)
-            }
-        except ValueError as error:
-            raise OSError('invalid SSH remote listing') from error
-    client = s3_client(destination)
-    prefix = destination.prefix.rstrip('/')
-    values: dict[str, int] = {}
-    paginator = client.get_paginator('list_objects_v2')
-    for page in paginator.paginate(Bucket=destination.bucket, Prefix=prefix):
-        for value in page.get('Contents', []):
-            if isinstance(key := value.get('Key'), str) and isinstance(
-                size := value.get('Size'), int
-            ):
-                values[key.removeprefix(f'{prefix}/')] = size
-    return values
 
 
 def _record_failure(

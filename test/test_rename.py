@@ -213,6 +213,7 @@ def test_rename_resumes_after_progress_local_and_remote_failures(
             self.objects = {
                 source.as_posix(): {
                     'ContentLength': 5,
+                    'ETag': 'original',
                     'Metadata': {'baccy-identity': 'original'},
                 }
             }
@@ -230,12 +231,14 @@ def test_rename_resumes_after_progress_local_and_remote_failures(
             Key: str,
             CopySource: dict[str, str],
             Config: object,
+            ExtraArgs: dict[str, str],
         ) -> None:
             if self.fail_copy:
                 raise ClientError({'Error': {'Code': 'ServiceUnavailable'}}, 'Copy')
             self.objects[Key] = self.objects[CopySource['Key']].copy()
 
-        def delete_object(self, Bucket: str, Key: str) -> None:
+        def delete_object(self, Bucket: str, Key: str, IfMatch: str) -> None:
+            assert IfMatch == self.objects[Key]['ETag']
             if self.fail_delete:
                 raise ClientError({'Error': {'Code': 'ServiceUnavailable'}}, 'Delete')
             assert (root / replacement).is_file()
@@ -295,6 +298,11 @@ def test_rename_resumes_after_progress_local_and_remote_failures(
     assert source.as_posix() in client.objects
     assert (tmp_path / 'rename-progress.json').is_file()
     client.fail_delete = False
+    for changed in (replacement, source):
+        client.objects[changed.as_posix()]['ETag'] = 'changed'
+        assert not rename_files(Settings(backup_root=tmp_path), [file], 'old', 'new')
+        assert source.as_posix() in client.objects
+        client.objects[changed.as_posix()]['ETag'] = 'original'
 
     assert rename_files(Settings(backup_root=tmp_path), [file], 'old', 'new') is True
     assert not (tmp_path / 'rename-progress.json').exists()

@@ -475,7 +475,7 @@ def test_network_recs_backup_is_available_for_project_upload(
     monkeypatch.setattr(
         'baccy.backup.backup_network_source', lambda *args, **kwargs: []
     )
-    monkeypatch.setattr('baccy.upload._upload', upload)
+    monkeypatch.setattr('baccy.transport.upload', upload)
     result = run_backup(
         Settings(
             backup_root=tmp_path / 'backup',

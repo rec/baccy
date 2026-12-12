@@ -59,14 +59,14 @@ def test_transfer_interrupt_does_not_record_success(
             def upload_file(self, *args: object, **kwargs: object) -> None:
                 raise KeyboardInterrupt
 
-        monkeypatch.setattr('baccy.upload.s3_client', lambda destination: Client())
+        monkeypatch.setattr('baccy.s3.s3_client', lambda destination: Client())
     else:
 
         def run(command: list[str]) -> None:
             if command[0] == 'scp':
                 raise KeyboardInterrupt
 
-        monkeypatch.setattr('baccy.upload._run', run)
+        monkeypatch.setattr('baccy.transport._run', run)
     source = ResolvedSource(
         source=PathSource(kind='path', name='recs', path=root), root=root
     )
@@ -132,7 +132,7 @@ def test_upload_rules_prefer_named_main_track_and_skip_unchanged(
         ''.join(json.dumps(record) + '\n' for record in records)
     )
     calls: list[list[str]] = []
-    monkeypatch.setattr('baccy.upload._run', lambda command: calls.append(command))
+    monkeypatch.setattr('baccy.transport._run', lambda command: calls.append(command))
     source = ResolvedSource(
         source=PathSource(kind='path', name='recs', path=root), root=root
     )
@@ -158,9 +158,13 @@ def test_upload_rules_prefer_named_main_track_and_skip_unchanged(
     assert [result.status for result in second] == ['unchanged']
     assert [result.status for result in writes] == ['writing']
     assert [call[0] for call in calls].count('scp') == 1
-    assert [call[0] for call in calls].count('ssh') == 1
-    assert next(call for call in calls if call[0] == 'scp')[-1] == (
-        'user@host:/srv/recs/project-name/2026-09-20/12-00-00/audio/1.flac'
+    assert [call[0] for call in calls].count('ssh') == 2
+    temporary = next(c for c in calls if c[0] == 'scp')[-1]
+    assert temporary.startswith(
+        'user@host:/srv/recs/project-name/2026-09-20/12-00-00/audio/.baccy-'
+    )
+    assert calls[-1][-1].endswith(
+        ' /srv/recs/project-name/2026-09-20/12-00-00/audio/1.flac'
     )
     warning = (
         'warning: ignoring zero frame count in completed audio record: '

@@ -259,10 +259,13 @@ def test_list_command_prints_uploaded_files(
     config.write_text(f'backup_root = "{tmp_path / "backup"}"\n')
     monkeypatch.setattr(
         'baccy.cli.list_present_uploads',
-        lambda settings: [
-            's3:archive/totm/audio.flac',
-            'ssh:user@example.org:/srv/a.html',
-        ],
+        lambda settings: (
+            [
+                's3:archive/totm/audio.flac',
+                'ssh:user@example.org:/srv/a.html',
+            ],
+            [],
+        ),
     )
 
     assert main(['--config', str(config), 'list']) == 0
