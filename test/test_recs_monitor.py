@@ -53,7 +53,7 @@ def test_busy_or_unknown_transition_abandons_transfer(
         with RecsMonitor(['state'], threading.Event(), 4) as monitor:
             with (tmp_path / 'partial').open('wb') as output:
                 with pytest.raises(BackupPaused):
-                    monitor.run(['copy'], check=False, timeout=10, stdout=output)
+                    monitor.run(['copy'], timeout=10, stdout=output)
         assert all(p.returncode == 0 for p in processes)
     finally:
         os.close(writer)
@@ -114,14 +114,12 @@ def test_remote_reader_finishes_or_is_cancelled_via_stdin_eof(
                     with pytest.raises(BackupPaused):
                         monitor.run(
                             ['ssh', 'host', 'exec sleep 60'],
-                            check=False,
                             timeout=10,
                             stdout=output,
                         )
                 else:
                     result = monitor.run(
                         ['ssh', 'host', 'exec printf data'],
-                        check=False,
                         timeout=10,
                         stdout=output,
                     )
@@ -170,10 +168,10 @@ def test_cancelled_network_copy_keeps_completed_files_and_retries_partial(
         ) -> subprocess.CompletedProcess[bytes]:
             nonlocal copies
             if 'find . -type f' in command[-1]:
-                return subprocess.CompletedProcess(
-                    command, 0, b'p/a.txt\x001\x004\x00p/b.txt\x001\x004\x00', b''
-                )
-            if 'stdout' in kwargs:
+                listing: BinaryIO = kwargs['stdout']
+                listing.write(b'p/a.txt\x001\x004\x00p/b.txt\x001\x004\x00')
+                return subprocess.CompletedProcess(command, 0, b'', b'')
+            if kwargs.get('stdout') is not None:
                 copies += 1
                 output: BinaryIO = kwargs['stdout']
                 output.write(b'data')

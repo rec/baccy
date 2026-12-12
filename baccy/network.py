@@ -8,9 +8,10 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import BinaryIO
 
 from pydantic import BaseModel, Field
 
@@ -23,6 +24,7 @@ from .copy import (
     sha256,
 )
 from .models import Candidate, FileResult, NetworkSource, ResolvedSource
+from .recs import files_being_written
 from .recs_monitor import BackupPaused, RecsMonitor
 
 _ARP_NODE = re.compile(
@@ -75,13 +77,14 @@ class NetworkDiscovery:
         self,
         run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
         verbose: bool = False,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self.run = run
         self.verbose = verbose
         self.sleep = sleep
         self.stopping = threading.Event()
-        self.seen: set[str] = set()
+        self.rejected: set[str] = set()
+        self.retry_after: dict[str, float] = {}
         self.machines: dict[str, NetworkMachine] = {}
         self.new_machines: list[NetworkMachine] = []
         self.sources: dict[str, NetworkRecsSource] = {}
@@ -93,12 +96,23 @@ class NetworkDiscovery:
         self.probe_failures = []
         active: list[NetworkRecsSource] = []
         pending: list[tuple[str, str]] = []
-        nodes = _network_nodes(self.run)
+        try:
+            nodes = _network_nodes(self.run)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            _LOGGER.warning('ARP discovery failed: %s', error)
+            self.unavailable_sources = []
+            return []
         present = {mac for mac, _ in nodes}
         self.unavailable_sources = [
             source for mac, source in self.sources.items() if mac not in present
         ]
+        for cache in (self.sources, self.machines, self.retry_after):
+            for key in cache.keys() - present:
+                del cache[key]
+        self.rejected.intersection_update(present)
         for mac, host in nodes:
+            if mac in self.rejected or time.monotonic() < self.retry_after.get(mac, 0):
+                continue
             if (source := self.sources.get(mac)) is not None:
                 active.append(source.model_copy(update={'host': host}))
                 self.sources[mac] = active[-1]
@@ -108,9 +122,6 @@ class NetworkDiscovery:
                 self.machines[mac] = NetworkMachine(mac=mac, host=host)
                 pending.append((mac, host))
                 continue
-            if mac in self.seen:
-                continue
-            self.seen.add(mac)
             self._log('network host %s (%s) discovered', host, mac)
             pending.append((mac, host))
         if pending:
@@ -120,7 +131,14 @@ class NetworkDiscovery:
                     for mac, host in pending
                 ]
                 for mac, host, probe in probes:
-                    result = probe.result()
+                    try:
+                        result = probe.result()
+                    except OSError as error:
+                        self.retry_after[mac] = time.monotonic() + 30
+                        self.probe_failures.append(
+                            (NetworkMachine(mac=mac, host=host), str(error))
+                        )
+                        continue
                     if result.returncode != 255 and not _is_authentication_failure(
                         result
                     ):
@@ -134,6 +152,7 @@ class NetworkDiscovery:
                         active.append(source)
                         self._log('network host %s (%s) has recs', host, mac)
                     elif _is_authentication_failure(result):
+                        self.rejected.add(mac)
                         detail = result.stderr.decode(errors='replace').strip()
                         self.probe_failures.append(
                             (NetworkMachine(mac=mac, host=host), detail)
@@ -145,6 +164,7 @@ class NetworkDiscovery:
                             detail,
                         )
                     elif result.returncode == 255:
+                        self.retry_after[mac] = time.monotonic() + 30
                         detail = result.stderr.decode(errors='replace').strip()
                         self.probe_failures.append(
                             (NetworkMachine(mac=mac, host=host), detail)
@@ -159,7 +179,7 @@ class NetworkDiscovery:
         return active
 
     def _probe_recs(self, host: str, mac: str) -> subprocess.CompletedProcess[bytes]:
-        result = _ssh(self.run, host, 'test -d "$HOME/recs"')
+        result = _ssh(self.run, host, 'test -d "$HOME/recs"', probe=True)
         for delay in (2.0, 4.0):
             if not _is_connection_failure(result):
                 break
@@ -169,8 +189,12 @@ class NetworkDiscovery:
                 mac,
                 int(delay),
             )
-            self.sleep(delay)
-            result = _ssh(self.run, host, 'test -d "$HOME/recs"')
+            if self.sleep is None:
+                if self.stopping.wait(delay):
+                    break
+            else:
+                self.sleep(delay)
+            result = _ssh(self.run, host, 'test -d "$HOME/recs"', probe=True)
         return result
 
     def _log(self, message: str, *values: object) -> None:
@@ -237,7 +261,26 @@ def _backup_network_source(
                 FileResult(source=source.name, status='failed', detail=detail)
             )
     counts = Counter(f.relative_path for f in files)
+    active: set[Path] = set()
+    uncertain: set[Path] = set()
+    files.sort(key=lambda f: f.relative_path.name != 'session-record.jsonl')
     for file in files:
+        is_journal = file.relative_path.name == 'session-record.jsonl'
+        if is_journal:
+            uncertain.add(file.relative_path.parent)
+        elif file.relative_path.suffix.casefold() in {'.wav', '.flac'} and (
+            file.relative_path in active
+            or any(p in uncertain for p in file.relative_path.parents)
+        ):
+            results.append(
+                FileResult(
+                    source=source.name,
+                    relative_path=file.relative_path,
+                    status='deferred',
+                    detail='remote recording active or journal unavailable',
+                )
+            )
+            continue
         if counts[file.relative_path] > 1:
             results.append(
                 FileResult(
@@ -279,13 +322,21 @@ def _backup_network_source(
                     }
                 )
         results.append(result)
+        if is_journal and result.status in {'copied', 'unchanged'}:
+            archive = (backup_root / 'audio').resolve()
+            try:
+                pending = files_being_written(archive / file.relative_path.parent)
+            except (OSError, ValueError):
+                continue
+            active.update(p.relative_to(archive) for p in pending)
+            uncertain.discard(file.relative_path.parent)
     return results
 
 
 def _network_nodes(
     run: Callable[..., subprocess.CompletedProcess[bytes]],
 ) -> list[tuple[str, str]]:
-    result = run(['arp', '-an'], capture_output=True, check=False)
+    result = run(['arp', '-an'], capture_output=True, check=False, timeout=5)
     if result.returncode != 0:
         return []
     nodes: dict[str, str] = {}
@@ -319,32 +370,55 @@ def _is_connection_failure(result: subprocess.CompletedProcess[bytes]) -> bool:
 def _recs_files(
     run: Callable[..., subprocess.CompletedProcess[bytes]], host: str, root: Path
 ) -> list[RemoteFile]:
-    result = _ssh(
-        run,
-        host,
-        f'cd "$HOME" && cd {shlex.quote(root.as_posix())} || exit\n' + _LIST_RECS_FILES,
-    )
-    if result.returncode != 0:
-        raise OSError(result.stderr.decode(errors='replace').strip())
-    values = result.stdout.split(b'\0')
-    if values.pop() != b'':
-        raise OSError('remote recs file list is incomplete')
-    files: list[RemoteFile] = []
-    if len(values) % 3:
-        raise OSError('remote recs file list is incomplete')
-    for path, mtime, size in zip(values[::3], values[1::3], values[2::3], strict=True):
-        relative_path = Path(path.decode(errors='surrogateescape'))
-        if relative_path.is_absolute() or '..' in relative_path.parts:
-            raise OSError(f'invalid remote path: {relative_path}')
-        files.append(
-            RemoteFile(
-                relative_path=relative_path,
-                mtime_ns=int(mtime) * 1_000_000_000,
-                size=int(size),
-                root=root,
-            )
+    with tempfile.TemporaryFile() as listing:
+        result = _ssh(
+            run,
+            host,
+            f'cd "$HOME" && cd {shlex.quote(root.as_posix())} || exit\n'
+            + _LIST_RECS_FILES,
+            stdout=listing,
         )
-    return files
+        if result.returncode != 0:
+            raise OSError(result.stderr.decode(errors='replace').strip())
+        listing.seek(0)
+        fields = _listing_fields(listing)
+        files: list[RemoteFile] = []
+        for path in fields:
+            relative_path = Path(path.decode(errors='surrogateescape'))
+            if (
+                not relative_path.parts
+                or relative_path.is_absolute()
+                or '..' in relative_path.parts
+            ):
+                raise OSError(f'invalid remote path: {relative_path}')
+            try:
+                mtime = int(next(fields))
+                size = int(next(fields))
+            except (StopIteration, ValueError) as error:
+                raise OSError('invalid remote file metadata') from error
+            if size < 0:
+                raise OSError('negative remote file size')
+            files.append(
+                RemoteFile(
+                    relative_path=relative_path,
+                    mtime_ns=mtime * 1_000_000_000,
+                    size=size,
+                    root=root,
+                )
+            )
+        return files
+
+
+def _listing_fields(listing: BinaryIO) -> Iterator[bytes]:
+    tail = b''
+    while chunk := listing.read(65536):
+        fields = (tail + chunk).split(b'\0')
+        tail = fields.pop()
+        if len(tail) > 65536:
+            raise OSError('oversized remote file field')
+        yield from fields
+    if tail:
+        raise OSError('remote recs file list is incomplete')
 
 
 def _backup_remote_file(
@@ -466,19 +540,15 @@ def _ssh(
     run: Callable[..., subprocess.CompletedProcess[bytes]],
     host: str,
     command: str,
-    **kwargs: object,
+    *,
+    stdout: BinaryIO | None = None,
+    probe: bool = False,
 ) -> subprocess.CompletedProcess[bytes]:
-    if 'stdout' not in kwargs:
-        kwargs['capture_output'] = True
-    else:
-        kwargs['stderr'] = subprocess.PIPE
     try:
-        return run(
-            ['ssh', *_SSH_OPTIONS, host, command],
-            check=False,
-            timeout=_COMMAND_TIMEOUT_SECONDS,
-            **kwargs,
-        )
+        args = ['ssh', *_SSH_OPTIONS, host, command]
+        if probe:
+            return run(args, capture_output=True, check=False, timeout=4)
+        return run(args, timeout=_COMMAND_TIMEOUT_SECONDS, stdout=stdout)
     except subprocess.TimeoutExpired as error:
         raise OSError(f'SSH command timed out: {host}') from error
 

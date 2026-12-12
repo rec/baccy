@@ -15,8 +15,9 @@ def notify(message: str) -> None:
             ['/usr/bin/osascript', '-e', _DISPLAY_NOTIFICATION, message],
             capture_output=True,
             check=False,
+            timeout=5,
         )
-    except OSError as error:
+    except (OSError, subprocess.TimeoutExpired) as error:
         _LOGGER.error('macOS notification failed: %s', error)
         return
     if result.returncode:

@@ -112,11 +112,15 @@ def _disk_info(
     mount: Path,
     diskutil: Callable[..., subprocess.CompletedProcess[bytes]],
 ) -> dict[str, object] | None:
-    result = diskutil(
-        ['diskutil', 'info', '-plist', str(mount)],
-        capture_output=True,
-        check=False,
-    )
+    try:
+        result = diskutil(
+            ['diskutil', 'info', '-plist', str(mount)],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if result.returncode != 0:
         return None
     value = plistlib.loads(result.stdout)

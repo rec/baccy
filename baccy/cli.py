@@ -15,12 +15,12 @@ from pydantic import BaseModel, Field
 from .application import Application, DaemonApplication
 from .backup import run_backup
 from .config import load_or_default
+from .destination_checks import test_destinations
 from .importer import import_recs
 from .listing import list_present_uploads
 from .models import BackupSummary, FileResult, Settings
 from .network import NetworkDiscovery
 from .rename import rename_files, renamed_files
-from .server_test import test_destinations
 from .service_cli import request_daemon_sync, service
 from .sync import sync
 from .watch import watch

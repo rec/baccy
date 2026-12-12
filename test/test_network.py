@@ -20,11 +20,19 @@ def monitored_network(
     def configure(
         run: Callable[..., subprocess.CompletedProcess[bytes]],
     ) -> NetworkDiscovery:
+        def capture(
+            command: list[str], **kwargs: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            result = run(command, **kwargs)
+            if result.stdout and (output := kwargs.get('stdout')) is not None:
+                cast(BinaryIO, output).write(result.stdout)
+            return result
+
         class Monitor:
             def __init__(
                 self, command: list[str], stop: Event, recording_tracks_allowed: int
             ) -> None:
-                self.run = run
+                self.run = capture
 
             def __enter__(self) -> 'Monitor':
                 return self
@@ -486,3 +494,49 @@ def test_network_recs_backup_is_available_for_project_upload(
 
     assert result.uploaded == 1
     assert uploads == [b'audio']
+
+
+def test_stalled_ssh_probe_recovers_after_departure() -> None:
+    nodes = iter(
+        [
+            b'? (pi.local) at aa:bb:cc:dd:ee:ff on en0',
+            b'',
+            b'? (pi.local) at aa:bb:cc:dd:ee:ff on en0',
+        ]
+    )
+    probes = 0
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        nonlocal probes
+        if command[0] == 'arp':
+            return subprocess.CompletedProcess(command, 0, next(nodes), b'')
+        probes += 1
+        if probes == 1:
+            raise subprocess.TimeoutExpired(command, 4)
+        return subprocess.CompletedProcess(command, 0, b'', b'')
+
+    discovery = NetworkDiscovery(run)
+    assert discovery.discover() == []
+    assert 'timed out' in discovery.probe_failures[0][1]
+    assert discovery.discover() == []
+    assert discovery.discover()[0].host == 'pi.local'
+
+
+@pytest.mark.parametrize('listing', [b'\x001\x001\x00', b'./file\x001\x00bad\x00'])
+def test_invalid_listing_reports_host_failure(
+    tmp_path: Path, monitored_network: Callable[..., NetworkDiscovery], listing: bytes
+) -> None:
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        data = (
+            b'? (pi.local) at aa:bb:cc:dd:ee:ff on en0'
+            if command[0] == 'arp'
+            else listing
+        )
+        return subprocess.CompletedProcess(command, 0, data, b'')
+
+    result = run_backup(
+        Settings(backup_root=tmp_path, discover_removable=False),
+        dry_run=True,
+        network=monitored_network(run),
+    )
+    assert result.failed == 1

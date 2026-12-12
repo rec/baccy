@@ -106,11 +106,8 @@ class RecsMonitor:
         self,
         command: list[str],
         *,
-        check: bool,
         timeout: float,
-        capture_output: bool = False,
         stdout: BinaryIO | None = None,
-        stderr: int | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         self.check()
         if stdout is not None:
@@ -141,7 +138,7 @@ class RecsMonitor:
                 captured.seek(0)
                 errors.seek(0)
                 return subprocess.CompletedProcess(
-                    command, process.returncode, captured.read(), errors.read()
+                    command, process.returncode, captured.read(4096), errors.read(4096)
                 )
             finally:
                 _finish(process)

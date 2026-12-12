@@ -316,7 +316,18 @@ def _artifact_plans(
                     )
                 )
                 continue
-            if not expression.matches(values):
+            try:
+                if not expression.matches(values):
+                    continue
+            except TypeError as error:
+                results.append(
+                    models.FileResult(
+                        source=project_name,
+                        relative_path=segment.path,
+                        status='failed',
+                        detail=f'invalid match for {rule.name}: {error}',
+                    )
+                )
                 continue
             destination = models.parse_destination(
                 rule.destination, settings.s3_max_bandwidth

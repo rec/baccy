@@ -14,7 +14,12 @@ def test_destinations(settings: models.Settings) -> list[str]:
     for value in destinations:
         try:
             _test_destination(models.parse_destination(value))
-        except (BotoCoreError, ClientError, OSError) as error:
+        except (
+            BotoCoreError,
+            ClientError,
+            OSError,
+            subprocess.TimeoutExpired,
+        ) as error:
             failures.append(f'{value}: {error}')
     return failures
 
@@ -23,7 +28,10 @@ def _test_destination(destination: models.Destination) -> None:
     if isinstance(destination, models.SshDestination):
         host = destination.host
         result = subprocess.run(
-            ['ssh', *SSH_OPTIONS, host, 'true'], capture_output=True, check=False
+            ['ssh', *SSH_OPTIONS, host, 'true'],
+            capture_output=True,
+            check=False,
+            timeout=10,
         )
         if result.returncode:
             raise OSError(result.stderr.decode(errors='replace').strip())
