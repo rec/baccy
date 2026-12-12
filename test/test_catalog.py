@@ -97,3 +97,24 @@ def test_catalog_recovers_if_rotation_fails_after_snapshot(
         )
 
     assert Catalog(tmp_path).latest('one', Path('a')) is not None
+
+
+@pytest.mark.parametrize(
+    'tail',
+    [
+        b'{"source":"broken',
+        b'{"source":"\xc3',
+        b'{"source":"two","relative_path":"b","result":"copied"}',
+    ],
+)
+def test_append_recovers_unterminated_event(tmp_path: Path, tail: bytes) -> None:
+    path = tmp_path / 'events.jsonl'
+    original = b'{"source":"one","relative_path":"a","result":"copied"}\n' + tail
+    path.write_bytes(original)
+    catalog = Catalog(tmp_path)
+    assert path.read_bytes() == original
+    catalog.append({'source': 'three', 'relative_path': 'c', 'result': 'copied'})
+    reopened = Catalog(tmp_path)
+    assert reopened.latest('one', Path('a'))
+    assert bool(reopened.latest('two', Path('b'))) == tail.endswith(b'}')
+    assert reopened.latest('three', Path('c'))

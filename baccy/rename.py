@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from reccy.paths import legal_url_path
 
 from .backup import BackupLock
+from .catalog import append_event
 from .models import S3Destination, Settings
 from .s3 import s3_client, s3_endpoint_url, s3_transfer_config
 from .upload_plan import planned_source_uploads
@@ -336,8 +337,4 @@ def _atomic_write(path: Path, content: str) -> None:
 
 def _log(backup_root: Path, value: dict[str, object]) -> None:
     timestamp = datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
-    backup_root.mkdir(parents=True, exist_ok=True)
-    with (backup_root / 'events.jsonl').open('a') as file:
-        file.write(json.dumps({'timestamp': timestamp} | value) + '\n')
-        file.flush()
-        os.fsync(file.fileno())
+    append_event(backup_root, {'timestamp': timestamp} | value)

@@ -34,11 +34,7 @@ class Catalog:
 
     def append(self, value: dict[str, object]) -> None:
         event = value | {'recorded_at_ns': time.time_ns()}
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open('a') as file:
-            file.write(json.dumps(event, sort_keys=True) + '\n')
-            file.flush()
-            os.fsync(file.fileno())
+        append_event(self.path.parent, event)
         self._apply(event)
         self._event_count += 1
         self.compact_if_needed()
@@ -156,7 +152,7 @@ class Catalog:
         if not self.path.exists():
             return latest, deferred, targets
         self._latest, self._deferred, self._targets = latest, deferred, targets
-        with self.path.open() as file:
+        with self.path.open('rb') as file:
             line = file.readline()
             line_number = 0
             while line:
@@ -165,8 +161,8 @@ class Catalog:
                 following = file.readline()
                 try:
                     value = json.loads(line)
-                except json.JSONDecodeError as error:
-                    if not following and not line.endswith('\n'):
+                except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                    if not following and not line.endswith(b'\n'):
                         _LOGGER.warning(
                             'ignoring incomplete final catalog line %s:%d',
                             self.path,
@@ -183,3 +179,32 @@ class Catalog:
                 self._apply(value)
                 line = following
         return latest, deferred, targets
+
+
+def append_event(root: Path, event: dict[str, object]) -> None:
+    """Append under the archive lock, repairing only an unterminated tail."""
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / 'events.jsonl').open('a+b') as file:
+        end = file.tell()
+        if end:
+            file.seek(end - 1)
+            if file.read(1) != b'\n':
+                offset = end
+                while offset:
+                    start = max(0, offset - 8192)
+                    file.seek(start)
+                    boundary = file.read(offset - start).rfind(b'\n')
+                    if boundary >= 0:
+                        offset = start + boundary + 1
+                        break
+                    offset = start
+                file.seek(offset)
+                try:
+                    json.loads(file.read())
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    file.truncate(offset)
+                else:
+                    file.write(b'\n')
+        file.write(json.dumps(event, sort_keys=True).encode() + b'\n')
+        file.flush()
+        os.fsync(file.fileno())

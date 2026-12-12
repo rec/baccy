@@ -15,7 +15,13 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from .catalog import Catalog
-from .copy import commit_snapshot, destination_state, ensure_destination_parent, sha256
+from .copy import (
+    commit_snapshot,
+    destination_state,
+    ensure_destination_parent,
+    matches_destination,
+    sha256,
+)
 from .models import Candidate, FileResult, NetworkSource, ResolvedSource
 from .recs_monitor import BackupPaused, RecsMonitor
 
@@ -363,7 +369,7 @@ def _backup_remote_file(
     )
     temporary = Path(name)
     try:
-        with catalog.staging(), os.fdopen(descriptor, 'wb') as output:
+        with os.fdopen(descriptor, 'wb') as output, catalog.staging():
             result = _ssh(
                 run,
                 source.host,
@@ -422,8 +428,7 @@ def _matches_catalog(
         record is not None
         and record.get('size') == file.size
         and record.get('mtime_ns') == file.mtime_ns
-        and destination.is_file()
-        and destination.stat().st_size == file.size
+        and matches_destination(destination, record)
     )
 
 

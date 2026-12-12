@@ -411,3 +411,42 @@ def test_backup_rejects_overlapping_source_and_destination_without_writing(
         run_backup(settings)
 
     assert not (source / 'backup').exists()
+
+
+def test_interrupted_journal_growth_preserves_previous_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / 'source'
+    source.mkdir()
+    journal = source / 'events.jsonl'
+    journal.write_bytes(b'{}\n')
+    settings = _settings(source, tmp_path / 'backup')
+    run_backup(settings)
+    journal.write_bytes(b'{}\n{"event":1}\n')
+
+    def short_write(
+        input_file: BinaryIO, output_file: BinaryIO, size: int
+    ) -> tuple[str, bytes]:
+        output_file.write(input_file.read(size - 1))
+        raise OSError('interrupted')
+
+    monkeypatch.setattr('baccy.copy._write_stream', short_write)
+    assert run_backup(settings).failed == 1
+    assert (settings.backup_root / 'photo/source/events.jsonl').read_bytes() == b'{}\n'
+
+
+def test_backup_repairs_same_size_damage_and_rejects_link(tmp_path: Path) -> None:
+    source = tmp_path / 'source'
+    source.mkdir()
+    original = source / 'photo.jpg'
+    original.write_bytes(b'good')
+    settings = _settings(source, tmp_path / 'backup')
+    run_backup(settings)
+    target = settings.backup_root / 'photo/source/photo.jpg'
+    target.write_bytes(b'bad!')
+    assert run_backup(settings).copied == 1
+    assert target.read_bytes() == b'good'
+    target.unlink()
+    target.symlink_to(original)
+    assert run_backup(settings).failed == 1
+    assert original.read_bytes() == b'good'

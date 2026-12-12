@@ -19,26 +19,9 @@ def copy_candidate(
     stability_seconds: float,
     now_ns: int | None = None,
 ) -> FileResult:
-    now = time.time_ns() if now_ns is None else now_ns
-    source = candidate.path
-    before = source.stat(follow_symlinks=False)
-    if not _is_regular_file(before):
-        return _result(candidate, 'deferred', 'source is no longer a regular file')
-    if candidate.active:
-        return _result(candidate, 'deferred', 'recs audio file is still being written')
-    if source.suffix == '.jsonl':
-        return _copy_jsonl_candidate(candidate, before, backup_root, catalog)
-    if _matches_catalog(candidate, before, backup_root, catalog):
-        return _result(candidate, 'unchanged')
-    if (
-        source.suffix != '.jsonl'
-        and now - before.st_mtime_ns < stability_seconds * 1_000_000_000
-    ):
-        return _result(
-            candidate, 'deferred', 'source is still within the stability interval'
-        )
-
-    return _copy_snapshot(candidate, before, backup_root, catalog)
+    return _process_candidate(
+        candidate, backup_root, catalog, stability_seconds, now_ns, False
+    )
 
 
 def preview_candidate(
@@ -47,6 +30,19 @@ def preview_candidate(
     catalog: Catalog,
     stability_seconds: float,
     now_ns: int | None = None,
+) -> FileResult:
+    return _process_candidate(
+        candidate, backup_root, catalog, stability_seconds, now_ns, True
+    )
+
+
+def _process_candidate(
+    candidate: Candidate,
+    backup_root: Path,
+    catalog: Catalog,
+    stability_seconds: float,
+    now_ns: int | None,
+    preview: bool,
 ) -> FileResult:
     now = time.time_ns() if now_ns is None else now_ns
     source = candidate.path
@@ -68,36 +64,8 @@ def preview_candidate(
         source, before.st_size
     ):
         return _result(candidate, 'deferred', 'JSONL source has a partial final line')
-    return _result(candidate, 'would_copy')
-
-
-def _copy_jsonl_candidate(
-    candidate: Candidate,
-    before: os.stat_result,
-    backup_root: Path,
-    catalog: Catalog,
-) -> FileResult:
-    destination = _destination(candidate, backup_root)
-    if record := catalog.latest(candidate.source.source.name, candidate.relative_path):
-        size = record.get('size')
-        digest = record.get('sha256')
-        if isinstance(size, int) and isinstance(digest, str):
-            if before.st_size == size and _matches_catalog(
-                candidate, before, backup_root, catalog
-            ):
-                return _result(candidate, 'unchanged')
-            if (
-                before.st_size > size
-                and destination.is_file()
-                and destination.stat().st_size == size
-                and sha256(destination) == digest
-                and _sha256_prefix(candidate.path, size) == digest
-            ):
-                return _append_jsonl(
-                    candidate, before, destination, backup_root, catalog, size
-                )
-    if not _has_complete_final_line(candidate.path, before.st_size):
-        return _result(candidate, 'deferred', 'JSONL source has a partial final line')
+    if preview:
+        return _result(candidate, 'would_copy')
     return _copy_snapshot(candidate, before, backup_root, catalog)
 
 
@@ -131,124 +99,37 @@ def _copy_snapshot(
             temporary.unlink(missing_ok=True)
 
 
-def _append_jsonl(
-    candidate: Candidate,
-    before: os.stat_result,
-    destination: Path,
-    backup_root: Path,
-    catalog: Catalog,
-    offset: int,
-) -> FileResult:
-    descriptor, name = tempfile.mkstemp(
-        prefix='.baccy-', suffix='.tmp', dir=destination.parent
-    )
-    temporary = Path(name)
-    try:
-        with candidate.path.open('rb') as input_file:
-            input_file.seek(offset)
-            with os.fdopen(descriptor, 'wb') as output_file:
-                _, last = _write_stream(
-                    input_file, output_file, before.st_size - offset
-                )
-                output_file.flush()
-                os.fsync(output_file.fileno())
-        if last != b'\n' or not _same_identity(
-            before, candidate.path.stat(follow_symlinks=False)
-        ):
-            return _result(candidate, 'deferred', 'JSONL source changed while copying')
-        with destination.open('ab') as output_file, temporary.open('rb') as input_file:
-            while chunk := input_file.read(_CHUNK_SIZE):
-                output_file.write(chunk)
-            output_file.flush()
-            os.fsync(output_file.fileno())
-        digest = sha256(destination)
-        if _sha256_prefix(candidate.path, before.st_size) != digest:
-            return _result(candidate, 'deferred', 'JSONL source changed while copying')
-        os.utime(destination, ns=(before.st_atime_ns, before.st_mtime_ns))
-        catalog.append(
-            {
-                'source': candidate.source.source.name,
-                'relative_path': candidate.relative_path.as_posix(),
-                'size': before.st_size,
-                'mtime_ns': before.st_mtime_ns,
-                'sha256': digest,
-                'destination': destination.relative_to(backup_root).as_posix(),
-                'copied_at_ns': time.time_ns(),
-                'result': 'copied',
-            }
-        )
-        return _result(candidate, 'copied')
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-
-
 def _snapshot(
     source: Path, before: os.stat_result, directory: Path
 ) -> tuple[Path | None, str]:
-    descriptor, name = tempfile.mkstemp(prefix='.baccy-', suffix='.tmp', dir=directory)
+    # Own the output before opening removable media, which may have disappeared.
+    descriptor, name = tempfile.mkstemp(dir=directory, prefix='.baccy-', suffix='.tmp')
     temporary = Path(name)
+    keep = False
     try:
+        with os.fdopen(descriptor, 'wb') as output:
+            with os.fdopen(_open_source(source), 'rb') as input_file:
+                if not _same_file(before, os.fstat(input_file.fileno())):
+                    return None, 'source changed before copying'
+                digest, last = _write_stream(input_file, output, before.st_size)
+                output.flush()
+                os.fsync(output.fileno())
+        after = source.stat(follow_symlinks=False)
         if source.suffix == '.jsonl':
-            snapshot = _snapshot_jsonl(source, before, descriptor, temporary)
-        else:
-            snapshot = _snapshot_regular(source, before, descriptor, temporary)
-        if snapshot[0] is None:
+            if not _same_identity(before, after) or after.st_size < before.st_size:
+                return None, 'JSONL source was replaced or truncated while copying'
+            if before.st_size and last != b'\n':
+                return None, 'JSONL source has a partial final line'
+            if _sha256_prefix(source, before.st_size) != digest:
+                return None, 'JSONL source changed while copying'
+        elif not _same_file(before, after):
+            return None, 'source changed while copying'
+        os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        keep = True
+        return temporary, digest
+    finally:
+        if not keep:
             temporary.unlink(missing_ok=True)
-        return snapshot
-    except (OSError, KeyboardInterrupt):
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def _snapshot_regular(
-    source: Path, before: os.stat_result, destination_descriptor: int, temporary: Path
-) -> tuple[Path | None, str]:
-    source_descriptor = _open_source(source)
-    try:
-        with os.fdopen(source_descriptor, 'rb', closefd=False) as input_file:
-            opened = os.fstat(source_descriptor)
-            if not _same_file(before, opened):
-                return None, 'source changed before copying'
-            with os.fdopen(destination_descriptor, 'wb', closefd=False) as output_file:
-                digest, _ = _write_stream(input_file, output_file, opened.st_size)
-                output_file.flush()
-                os.fsync(output_file.fileno())
-    finally:
-        os.close(source_descriptor)
-        os.close(destination_descriptor)
-    after = source.stat(follow_symlinks=False)
-    if not _same_file(before, after):
-        return None, 'source changed while copying'
-    os.utime(temporary, ns=(after.st_atime_ns, after.st_mtime_ns))
-    return temporary, digest
-
-
-def _snapshot_jsonl(
-    source: Path, before: os.stat_result, destination_descriptor: int, temporary: Path
-) -> tuple[Path | None, str]:
-    source_descriptor = _open_source(source)
-    try:
-        with os.fdopen(source_descriptor, 'rb', closefd=False) as input_file:
-            opened = os.fstat(source_descriptor)
-            if not _same_file(before, opened):
-                return None, 'source changed before copying'
-            with os.fdopen(destination_descriptor, 'wb', closefd=False) as output_file:
-                digest, last = _write_stream(input_file, output_file, opened.st_size)
-                output_file.flush()
-                os.fsync(output_file.fileno())
-    finally:
-        os.close(source_descriptor)
-        os.close(destination_descriptor)
-    after = source.stat(follow_symlinks=False)
-    if not _same_identity(before, after) or after.st_size < before.st_size:
-        return None, 'JSONL source was replaced or truncated while copying'
-    if before.st_size and last != b'\n':
-        return None, 'JSONL source has a partial final line'
-    if _sha256_prefix(source, before.st_size) != digest:
-        return None, 'JSONL source changed while copying'
-    os.utime(temporary, ns=(after.st_atime_ns, after.st_mtime_ns))
-    return temporary, digest
 
 
 def _open_source(path: Path) -> int:
@@ -323,6 +204,7 @@ def commit_snapshot(
             'mtime_ns': before.st_mtime_ns,
             'sha256': digest,
             'destination': destination.relative_to(backup_root).as_posix(),
+            'destination_revision': list(destination_state(destination) or ()),
             'copied_at_ns': time.time_ns(),
             'result': status,
         }
@@ -350,7 +232,18 @@ def _matches_catalog(
     ):
         return False
     destination = _destination(candidate, backup_root)
-    return destination.is_file() and destination.stat().st_size == source.st_size
+    return matches_destination(destination, record)
+
+
+def matches_destination(destination: Path, record: dict[str, object]) -> bool:
+    revision = destination_state(destination)
+    return (
+        revision is not None
+        and not destination.is_symlink()
+        and destination.is_file()
+        and revision[2] == record.get('size')
+        and list(revision) == record.get('destination_revision')
+    )
 
 
 def ensure_destination_parent(backup_root: Path, parent: Path) -> None:
