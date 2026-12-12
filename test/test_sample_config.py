@@ -1,18 +1,15 @@
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pytest
 
+from baccy.config import load
 from baccy.models import Settings
 
-if TYPE_CHECKING:
-    from reccy.pytest_plugin import SampleConfigRegression
 
-pytest_plugins = ['reccy.pytest_plugin']
-
-
-def test_sample_config(
-    sample_config_regression: 'SampleConfigRegression', monkeypatch: pytest.MonkeyPatch
+def test_sample_config_uses_current_users_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(Path, 'home', staticmethod(lambda: Path('/home/sample')))
-    sample_config_regression(Settings)
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    sample = load(Path(__file__).parents[1] / 'doc/sample-config.toml')
+    assert sample == Settings()
+    assert sample.backup_root == tmp_path / 'baccy'
