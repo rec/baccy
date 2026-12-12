@@ -1,8 +1,17 @@
 # Archive a performance
 
-Use offline files. Save a JSON contribution beside each host's material.
-For example, put `recorder.json` beside the `first` and `second` session
-directories. List the first session and baccy follows its continuations.
+Work from a stationary copy of the show's files. Give baccy the JSON
+contributions for the runs you want to keep.
+
+- Finalizing the first recs session `first` writes `first.contribution.json`
+  beside the directory. baccy follows the continuations.
+- Saving a slyde report `evening.json` writes `evening.json.contribution.json`
+  beside it. Keep the score and its assets below the same directory.
+- showCo saves a snapshot of incident history for each run. Choose the
+  matching `.contribution.json` beside the snapshot.
+
+For older recordings you can write the contribution yourself. Put
+`recorder.json` beside the `first` and `second` session directories.
 
 ```json
 {
@@ -40,6 +49,8 @@ Include the following as needed.
 - `observation`, `capture` and `render` preserve reports, recorded outputs
   and reference renders. Keep native reports even when also supplying
   [playback timing](https://github.com/rec/ufor/blob/main/conformance/contribution.json).
+  For an SFZ audition, keep the full import report including unsupported
+  features. Save peak and loudness readings alongside the rendered WAV.
 
 Use `external` for labels of unavailable inputs. Providers are never run
 and remote media is never downloaded. Review all inputs before sharing.
