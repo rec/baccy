@@ -240,7 +240,7 @@ def test_upload_rules_include_main_tracks_on_dry_run(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize('separate_capture_clock', [False, True])
-def test_upload_accepts_compact_recs_v5_audio_records(
+def test_upload_accepts_headerless_compact_audio_records(
     tmp_path: Path, separate_capture_clock: bool
 ) -> None:
     root = tmp_path / 'recs'
@@ -320,6 +320,57 @@ def test_upload_accepts_compact_recs_v5_audio_records(
     assert [(result.relative_path, result.status) for result in results] == [
         (Path('project/session/audio/mic.flac'), 'would_upload')
     ]
+
+
+@pytest.mark.parametrize('version', [4, 5])
+def test_upload_uses_stored_length_instead_of_session_position(
+    tmp_path: Path, version: int
+) -> None:
+    root = tmp_path / 'recs'
+    session = root / 'project' / 'session'
+    session.mkdir(parents=True)
+    (session / 'mic.flac').write_bytes(b'audio')
+    journal = session / 'session-record.jsonl'
+    start = dict(
+        type='file_started',
+        timestamp='2026-09-24T20:00:00Z',
+        stream_id='audio:Mic:1',
+        path='mic.flac',
+        clock_id='mic',
+        source_channels=[1],
+        sample_rate=48000,
+        frame_count=172800000,
+    )
+    finish = dict(start, type='file_finished', frame_count=173280000)
+    header = dict(type='header', version=version, started_at=start['timestamp'])
+    settings = Settings.model_validate(
+        {
+            'backup_root': tmp_path / 'backup',
+            'uploads': [
+                {
+                    'name': 'archive',
+                    'match': 'duration == 10',
+                    'encoding': {'format': 'source'},
+                    'destination': 's3:archive',
+                }
+            ],
+        }
+    )
+    source = ResolvedSource(
+        source=PathSource(kind='path', name='recs', path=root), root=root
+    )
+    journal.write_text(''.join(json.dumps(r) + '\n' for r in [header, start, finish]))
+    (failure,) = publish_sessions([source], settings, dry_run=True)
+    assert failure.status == 'failed' and 'quantity count' in failure.detail
+    finish['quantity_count'] = 480000
+    journal.write_text(''.join(json.dumps(r) + '\n' for r in [header, start, finish]))
+    (result,) = publish_sessions([source], settings, dry_run=True)
+    assert result.status == 'would_upload'
+    discard = dict(start, type='file_discarded')
+    journal.write_text(
+        ''.join(json.dumps(r) + '\n' for r in [header, start, discard, finish])
+    )
+    assert publish_sessions([source], settings, dry_run=True) == []
 
 
 @pytest.mark.parametrize(

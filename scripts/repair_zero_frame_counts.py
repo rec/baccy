@@ -8,7 +8,12 @@ from typing import Annotated
 import tyro
 from pydantic import BaseModel
 
-from baccy.recs import check_offline, is_audio_record, journal_revision
+from baccy.recs import (
+    check_offline,
+    is_audio_record,
+    journal_revision,
+    requires_quantity,
+)
 
 
 class RepairZeroFrameCountsCommand(BaseModel, frozen=True):
@@ -39,18 +44,21 @@ def _repair_journal(journal: Path) -> int:
     lines = journal.read_text().splitlines(keepends=True)
     repaired = 0
     replacement: list[str] = []
+    require_quantity = False
     for line in lines:
         if not line.endswith('\n'):
             raise ValueError('incomplete journal record')
         record = json.loads(line)
         if not isinstance(record, dict):
             raise ValueError('invalid recs record')
+        if record.get('type') == 'header':
+            require_quantity = requires_quantity(record)
         if _is_zero_frame_audio_finish(record):
             path = _audio_path(journal.parent, record)
             frames = _frame_count(path)
             if frames > 0:
                 record['frame_count'] = frames
-                if 'quantity_count' in record:
+                if require_quantity or 'quantity_count' in record:
                     record['quantity_count'] = frames
                 line = json.dumps(record) + '\n'
                 repaired += 1

@@ -67,6 +67,10 @@ def files_being_written(directory: Path) -> list[Path]:
     return sorted(paths)
 
 
+def requires_quantity(header: dict[str, object]) -> bool:
+    return header.get('version') in (4, 5)
+
+
 def is_audio_record(record: dict[str, object]) -> bool:
     stream_id = record.get('stream_id')
     return record.get('media_type') == 'audio' or (

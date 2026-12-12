@@ -10,14 +10,20 @@ from scripts import repair_zero_frame_counts
 SCRIPT = Path(__file__).parents[1] / 'scripts' / 'repair_zero_frame_counts.py'
 
 
-def test_repair_zero_frame_counts_updates_flac_session_records(tmp_path: Path) -> None:
+@pytest.mark.parametrize('version', [None, 4, 5])
+def test_repair_zero_frame_counts_updates_flac_session_records(
+    tmp_path: Path, version: int | None
+) -> None:
     session = tmp_path / 'project' / 'session'
     audio = session / 'audio' / 'recording.flac'
     audio.parent.mkdir(parents=True)
     _write_flac(audio, 48_000)
     journal = session / 'session-record.jsonl'
+    header: dict[str, object] = {'type': 'header'}
+    if version is not None:
+        header['version'] = version
     journal.write_text(
-        '{"type":"header"}\n'
+        json.dumps(header) + '\n'
         '{"type":"file_finished","media_type":"audio",'
         '"stream_id":"audio:device:track","path":"audio/recording.flac",'
         '"frame_count":0}\n'
@@ -34,8 +40,12 @@ def test_repair_zero_frame_counts_updates_flac_session_records(tmp_path: Path) -
     assert result.returncode == 0
     assert result.stdout == f'{journal}: repaired 1 frame counts\n'
     records = [json.loads(line) for line in journal.read_text().splitlines()]
-    assert records[0] == {'type': 'header'}
+    assert records[0] == header
     assert records[1]['frame_count'] == 48_000
+    if version is None:
+        assert 'quantity_count' not in records[1]
+    else:
+        assert records[1]['quantity_count'] == 48_000
 
 
 def _write_flac(path: Path, frames: int) -> None:

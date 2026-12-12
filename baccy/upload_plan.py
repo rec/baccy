@@ -14,7 +14,12 @@ from . import models
 from .catalog import Catalog
 from .copy import sha256
 from .match import MatchExpression
-from .recs import audio_stream_parts, is_audio_record, open_session_file
+from .recs import (
+    audio_stream_parts,
+    is_audio_record,
+    open_session_file,
+    requires_quantity,
+)
 from .s3 import s3_endpoint_url
 
 _LOGGER = logging.getLogger(__name__)
@@ -90,6 +95,7 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
     source_details: dict[str, tuple[str, int]] = {}
     clock_rates: dict[str, int] = {}
     segments: list[Segment] = []
+    require_quantity = False
     with open_session_file(journal.parent, journal) as file:
         for line in file:
             if not line.endswith(b'\n'):
@@ -98,6 +104,9 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
             if not isinstance(value, dict):
                 raise ValueError(f'invalid recs record in {journal}')
             record_type = value.get('type')
+            if record_type == 'header':
+                require_quantity = requires_quantity(value)
+                continue
             if record_type == 'source_online':
                 _record_source_details(value, source_details)
                 continue
@@ -108,14 +117,26 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
                 continue
             stream_id = value.get('stream_id')
             path = value.get('path')
-            if record_type not in {'file_started', 'file_finished'}:
+            if record_type not in {'file_started', 'file_finished', 'file_discarded'}:
                 continue
             if not isinstance(stream_id, str) or not isinstance(path, str):
                 raise ValueError(f'invalid audio lifecycle record in {journal}')
             identity = stream_id, path
             if record_type == 'file_started':
                 starts[identity] = value
-            elif (start := starts.get(identity)) is not None:
+            elif record_type == 'file_discarded':
+                starts.pop(identity, None)
+            elif (start := starts.pop(identity, None)) is not None:
+                # Imported zero-length placeholders predate measured quantities.
+                placeholder = start.get('frame_count') == value.get('frame_count') == 0
+                if (
+                    require_quantity
+                    and not placeholder
+                    and value.get('quantity_count') is None
+                ):
+                    raise ValueError(
+                        f'Finished file has no quantity count: {path} in {journal}'
+                    )
                 if (
                     segment := _segment(
                         start,
@@ -207,7 +228,7 @@ def _segment(
         or not isinstance(source, str)
         or not isinstance(channels, list)
         or not all(isinstance(channel, int) and channel > 0 for channel in channels)
-        or not isinstance(frames, int)
+        or type(frames) is not int
         or frames < 0
         or not isinstance(sample_rate, int)
         or sample_rate <= 0
