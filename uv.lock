@@ -3,7 +3,7 @@ revision = 3
 requires-python = ">=3.13"
 
 [options]
-exclude-newer = "2026-12-05T17:24:25.74416Z"
+exclude-newer = "2026-12-05T17:52:59.117076Z"
 exclude-newer-span = "P1W"
 
 [manifest]
@@ -51,7 +51,7 @@ requires-dist = [
     { name = "simpleeval", specifier = ">=1.0.6" },
     { name = "tomlkit", specifier = ">=0.15.1" },
     { name = "tyro", specifier = ">=1.0.16" },
-    { name = "ufor", git = "ssh://git@github.com/rec/ufor.git?rev=4e8b262919d9332b90e877245c2304c6869bf883" },
+    { name = "ufor", git = "ssh://git@github.com/rec/ufor.git?rev=4b38c0bb30fe0fcf9ac28ed781204fe3e072e9fa" },
 ]
 
 [package.metadata.requires-dev]
@@ -616,7 +616,7 @@ wheels = [
 [[package]]
 name = "ufor"
 version = "0.3.0"
-source = { git = "ssh://git@github.com/rec/ufor.git?rev=4e8b262919d9332b90e877245c2304c6869bf883#4e8b262919d9332b90e877245c2304c6869bf883" }
+source = { git = "ssh://git@github.com/rec/ufor.git?rev=4b38c0bb30fe0fcf9ac28ed781204fe3e072e9fa#4b38c0bb30fe0fcf9ac28ed781204fe3e072e9fa" }
 dependencies = [
     { name = "pydantic" },
     { name = "reccy" },

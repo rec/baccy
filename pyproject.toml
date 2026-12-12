@@ -42,7 +42,7 @@ baccy = "baccy.__main__:main"
 override-dependencies = ["reccy"]
 
 [tool.uv.sources]
-ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "4e8b262919d9332b90e877245c2304c6869bf883" }
+ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "4b38c0bb30fe0fcf9ac28ed781204fe3e072e9fa" }
 reccy = { path = "../reccy" }
 
 [dependency-groups]
