@@ -8,6 +8,7 @@ from typing import BinaryIO
 
 from .catalog import Catalog
 from .models import Candidate, FileResult
+from .recs import open_session_file
 
 _CHUNK_SIZE = 1024 * 1024
 
@@ -273,9 +274,9 @@ def _ensure_directory(backup_root: Path, directory: Path) -> None:
             current.mkdir()
 
 
-def sha256(path: Path) -> str:
+def sha256(path: Path, root: Path | None = None) -> str:
     digest = hashlib.sha256()
-    with path.open('rb') as file:
+    with open_session_file(root or path.parent, path) as file:
         for chunk in iter(lambda: file.read(_CHUNK_SIZE), b''):
             digest.update(chunk)
     return digest.hexdigest()

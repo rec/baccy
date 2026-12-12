@@ -448,10 +448,10 @@ def test_network_recs_backup_is_available_for_project_upload(
         '{"type":"file_finished","media_type":"audio","stream_id":"mic",'
         '"path":"audio.flac","frame_count":48000,"sample_rate":48000}\n'
     )
-    uploads: list[Path] = []
+    uploads: list[bytes] = []
 
     def upload(plan: object, path: Path) -> bool:
-        uploads.append(path)
+        uploads.append(path.read_bytes())
         return True
 
     class Discovery:
@@ -485,6 +485,4 @@ def test_network_recs_backup_is_available_for_project_upload(
     )
 
     assert result.uploaded == 1
-    assert uploads == [
-        tmp_path / 'backup' / 'audio' / 'project' / 'session' / 'audio.flac'
-    ]
+    assert uploads == [b'audio']

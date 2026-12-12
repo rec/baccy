@@ -91,7 +91,7 @@ def test_landing_page_upload_uses_default_template_and_mp3_urls(
         (Path('project/20260920-120000.mp3'), 'uploaded'),
         (Path('project/index.html'), 'uploaded'),
     ]
-    assert encoded[0].parent == Path('/tmp')
+    assert encoded[0].is_relative_to('/tmp')
     assert not encoded[0].exists()
     page = next((tmp_path / 'backup' / 'artifacts').glob('*/index.html'))
     expected = Path(__file__).parent / 'fixtures' / 'landing.html'

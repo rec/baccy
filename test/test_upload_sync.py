@@ -38,14 +38,15 @@ def test_sync_uses_remote_names_without_hashing_sources(
         lambda destination: {'concert/2026/09/24/20-00-00/audio.flac': 5},
     )
     monkeypatch.setattr(
-        'baccy.upload_plan._source_hash',
-        lambda path: pytest.fail('sync must not hash sources'),
+        'baccy.upload_plan.sha256',
+        lambda *args: pytest.fail('sync must not hash sources'),
     )
 
     result = sync([Path('concert')], settings)
 
     assert result.unchanged == 1
     assert result.uploaded == 0
+    monkeypatch.undo()
 
     monkeypatch.setattr(
         'baccy.upload._remote_targets',

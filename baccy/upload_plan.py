@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import sys
-from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
@@ -13,8 +12,9 @@ from pydantic import BaseModel
 from reccy.paths import legal_url_path
 
 from . import models
-from .catalog import Catalog
+from .copy import sha256
 from .match import MatchExpression
+from .recs import open_session_file
 from .s3 import s3_endpoint_url
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,8 +46,14 @@ class ArtifactPlan(BaseModel, frozen=True):
     rule: models.UploadRule
     destination: models.Destination
     target: PurePosixPath
-    identity: str
-    source_hash: str
+    session_root: Path
+    source_hash: str = ''
+
+    @property
+    def identity(self) -> str:
+        return _artifact_identity(
+            self.session, self.source_hash, self.segment, self.rule, self.destination
+        )
 
 
 class LandingPagePlan(BaseModel, frozen=True):
@@ -74,7 +80,6 @@ def planned_source_uploads(settings: models.Settings) -> list[ArtifactPlan]:
             relative_session.parts[0],
             settings,
             expressions,
-            True,
         )
         plans.extend(plan for plan in values if plan.rule.encoding.format == 'source')
     return plans
@@ -85,9 +90,9 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
     source_details: dict[str, tuple[str, int]] = {}
     clock_rates: dict[str, int] = {}
     segments: list[Segment] = []
-    with journal.open() as file:
+    with open_session_file(journal.parent, journal) as file:
         for line in file:
-            if not line.endswith('\n'):
+            if not line.endswith(b'\n'):
                 break
             value = json.loads(line)
             if not isinstance(value, dict):
@@ -266,8 +271,6 @@ def _artifact_plans(
     project_name: str,
     settings: models.Settings,
     expressions: dict[str, MatchExpression],
-    sync: bool,
-    catalog: Catalog | None = None,
 ) -> tuple[list[ArtifactPlan], list[models.FileResult]]:
     plans: list[ArtifactPlan] = []
     results: list[models.FileResult] = []
@@ -320,43 +323,6 @@ def _artifact_plans(
             )
             try:
                 target = _render_target(rule, relative_session, segment)
-                source_path = session_root / segment.path
-                record = (
-                    catalog.latest_target(
-                        _destination_identity(destination), target.as_posix()
-                    )
-                    if catalog is not None and not sync
-                    else None
-                )
-                if sync:
-                    source_hash = segment.path.as_posix()
-                else:
-                    source_stat = source_path.stat()
-                    if (
-                        record is not None
-                        and record.get('size') == source_stat.st_size
-                        and record.get('mtime_ns') == source_stat.st_mtime_ns
-                        and isinstance(saved_hash := record.get('source_hash'), str)
-                    ):
-                        source_hash = saved_hash
-                    else:
-                        source_hash = _planned_source_hash(
-                            source_path,
-                            (
-                                source_stat.st_dev,
-                                source_stat.st_ino,
-                                source_stat.st_size,
-                                source_stat.st_mtime_ns,
-                                source_stat.st_ctime_ns,
-                            ),
-                        )
-                identity = _artifact_identity(
-                    session=relative_session,
-                    source_hash=source_hash,
-                    segment=segment,
-                    rule=rule,
-                    destination=destination,
-                )
             except (OSError, ValueError) as error:
                 results.append(
                     models.FileResult(
@@ -376,8 +342,7 @@ def _artifact_plans(
                     rule=rule,
                     destination=destination,
                     target=target,
-                    identity=identity,
-                    source_hash=source_hash,
+                    session_root=session_root,
                 )
             )
     return plans, results
@@ -468,6 +433,7 @@ def _landing_page_plans(
                     'project': project,
                     'target': target.as_posix(),
                     'urls': urls,
+                    'content': content,
                 },
                 sort_keys=True,
             ).encode()
@@ -512,18 +478,40 @@ def _artifact_identity(
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-@lru_cache(maxsize=16_384)
-def _planned_source_hash(path: Path, _revision: tuple[int, ...]) -> str:
-    # Keep planning hashes across watcher passes, even before an upload is recorded.
-    return _source_hash(path)
+_hashes: dict[Path, tuple[list[int], str]] = {}
 
 
-def _source_hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open('rb') as source:
-        while block := source.read(1_048_576):
-            digest.update(block)
-    return digest.hexdigest()
+def retain_sources(plans: list[ArtifactPlan]) -> None:
+    current = {p.session_root / p.segment.path for p in plans}
+    for path in _hashes.keys() - current:
+        _hashes.pop(path, None)
+
+
+def source_revision(plan: ArtifactPlan) -> list[int]:
+    path = plan.session_root / plan.segment.path
+    with open_session_file(plan.session_root, path) as source:
+        info = os.fstat(source.fileno())
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def identify(
+    plan: ArtifactPlan, revision: list[int], record: dict[str, object] | None
+) -> ArtifactPlan:
+    path = plan.session_root / plan.segment.path
+    if (
+        record
+        and record.get('source_revision') == revision
+        and isinstance(saved := record.get('source_hash'), str)
+    ):
+        digest = saved
+    elif (cached := _hashes.get(path)) and cached[0] == revision:
+        digest = cached[1]
+    else:
+        digest = sha256(path, plan.session_root)
+        if source_revision(plan) != revision:
+            raise OSError(f'source changed during hashing: {path}')
+        _hashes[path] = revision, digest
+    return plan.model_copy(update={'source_hash': digest})
 
 
 def _destination_identity(destination: models.Destination) -> str:

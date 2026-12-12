@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import wave
@@ -91,8 +92,8 @@ def test_unchanged_publication_reuses_recorded_source_hash(
 
     assert publish_sessions([source], settings, dry_run=False)[0].status == 'uploaded'
     monkeypatch.setattr(
-        'baccy.upload_plan._source_hash',
-        lambda path: pytest.fail('unchanged source should not be rehashed'),
+        'baccy.upload_plan.sha256',
+        lambda *args: pytest.fail('unchanged source should not be rehashed'),
     )
 
     assert publish_sessions([source], settings, dry_run=False)[0].status == 'unchanged'
@@ -266,6 +267,53 @@ def test_landing_pages_in_separate_directories_upload_independently(
     ]
 
 
+def test_scoped_sync_defers_shared_index_and_detects_collisions(tmp_path: Path) -> None:
+    root = tmp_path / 'audio'
+    config = _settings(tmp_path).model_dump()
+    config['uploads'][0]['encoding'] = {'format': 'mp3', 'bitrate_kbps': 128}
+    config['landing_pages'] = [{'upload': 'archive', 'destination': 's3:archive'}]
+    settings = Settings.model_validate(config)
+    selected = root / 'project/first'
+    _session(selected, 'one.wav')
+    (selected / 'one.wav').write_bytes(b'one')
+    for session, filename in [('second', 'two.wav'), ('third', 'one.wav')]:
+        directory = root / 'project' / session
+        _session(directory, filename)
+        (directory / filename).write_bytes(b'two')
+        results = publish_sessions(
+            [_source(root)], settings, True, sync=True, directories=[selected]
+        )
+        assert results[0].status == (
+            'would_upload' if session == 'second' else 'deferred'
+        )
+        assert results[1].status == 'deferred'
+
+
+def test_page_republishes_when_template_reverts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'audio'
+    session = root / 'project/session'
+    _session(session, 'audio.flac')
+    (session / 'audio.flac').write_bytes(b'audio')
+    settings = Settings.model_validate(
+        _settings(tmp_path).model_dump()
+        | {'landing_pages': [{'upload': 'archive', 'destination': 's3:archive'}]}
+    )
+    monkeypatch.setattr('baccy.upload._upload', lambda plan, path: True)
+    pages: list[str] = []
+    monkeypatch.setattr(
+        'baccy.upload._upload_landing_page',
+        lambda plan, path: pages.append(path.read_text()) or True,
+    )
+    for template in ('first', 'second', 'first'):
+        monkeypatch.setattr(
+            'baccy.upload_plan._DEFAULT_LANDING_PAGE_TEMPLATE', template
+        )
+        publish_sessions([_source(root)], settings, False)
+    assert pages == ['first', 'second', 'first']
+
+
 def test_landing_page_waits_for_failed_audio_upload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -433,6 +481,17 @@ def test_s3_sync_uses_recorded_identity_without_downloading(
     settings = _settings(tmp_path)
 
     class FakeS3:
+        body = b''
+
+        def get_object(self, **kwargs: object) -> dict[str, object]:
+            return {'Body': self}
+
+        def iter_chunks(self, chunk_size: int) -> list[bytes]:
+            return [self.body]
+
+        def close(self) -> None:
+            pass
+
         def __init__(self) -> None:
             self.objects: dict[str, dict[str, object]] = {}
             self.uploads = 0
@@ -451,6 +510,7 @@ def test_s3_sync_uses_recorded_identity_without_downloading(
             ExtraArgs: dict[str, object],
         ) -> None:
             self.uploads += 1
+            self.body = Path(Filename).read_bytes()
             self.objects[Key] = {
                 'ContentLength': Path(Filename).stat().st_size,
                 'Metadata': ExtraArgs['Metadata'],
@@ -477,6 +537,81 @@ def test_s3_sync_uses_recorded_identity_without_downloading(
         'uploaded'
     )
     assert client.uploads == 2
+    client.body = b'wrong'
+    assert (
+        publish_sessions([source], settings, False, sync=True, verify=True)[0].status
+        == 'uploaded'
+    )
+    assert client.body == b'audio'
+    assert client.uploads == 3
+
+
+def test_sync_regenerates_flac_after_source_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'audio'
+    session = root / 'project/session'
+    _session(session, 'audio.wav')
+    source = session / 'audio.wav'
+    config = _settings(tmp_path).model_dump()
+    config['uploads'][0]['encoding'] = {'format': 'flac'}
+    settings = Settings.model_validate(config)
+    transfers: list[bytes] = []
+
+    def encode(command: list[str], **kwargs: object) -> None:
+        Path(command[-1]).write_bytes(Path(command[3]).read_bytes())
+
+    monkeypatch.setattr('baccy.upload.subprocess.run', encode)
+    monkeypatch.setattr('baccy.upload._remote_targets', lambda destination: {})
+    monkeypatch.setattr(
+        'baccy.upload._upload',
+        lambda plan, path: transfers.append(path.read_bytes()) or True,
+    )
+    for data in (b'first', b'other', b'first'):
+        source.write_bytes(data)
+        assert (
+            publish_sessions([_source(root)], settings, False, sync=len(transfers) < 2)[
+                0
+            ].status
+            == 'uploaded'
+        )
+    assert transfers == [b'first', b'other', b'first']
+
+
+def test_source_replaced_during_transfer_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'audio'
+    session = root / 'project/session'
+    _session(session, 'audio.flac')
+    source = session / 'audio.flac'
+    source.write_bytes(b'first')
+    transfers: list[bytes] = []
+
+    def transfer(plan: ArtifactPlan, path: Path) -> bool:
+        if not transfers:
+            source.write_bytes(b'other')
+        transfers.append(path.read_bytes())
+        return True
+
+    monkeypatch.setattr('baccy.upload._upload', transfer)
+    assert [
+        publish_sessions([_source(root)], _settings(tmp_path), False)[0].status
+        for _ in range(2)
+    ] == ['deferred', 'uploaded']
+    assert transfers == [b'first', b'other']
+
+
+def test_publication_rejects_linked_media_parent(tmp_path: Path) -> None:
+    root = tmp_path / 'audio'
+    session = root / 'project/session'
+    _session(session, 'linked/audio.flac')
+    (tmp_path / 'audio.flac').write_bytes(b'private')
+    (session / 'linked').symlink_to(tmp_path)
+    assert (
+        publish_sessions([_source(root)], _settings(tmp_path), True)[0].status
+        == 'failed'
+    )
 
 
 def test_upload_planning_reuses_hash_until_audio_changes(
@@ -491,7 +626,7 @@ def test_upload_planning_reuses_hash_until_audio_changes(
     source = _source(root)
     hashed: list[Path] = []
     monkeypatch.setattr(
-        'baccy.upload_plan._source_hash', lambda path: hashed.append(path) or 'digest'
+        'baccy.upload_plan.sha256', lambda path, root: hashed.append(path) or 'digest'
     )
     assert (
         publish_sessions([source], settings, dry_run=True)[0].status == 'would_upload'
@@ -526,7 +661,10 @@ def test_verified_sync_detects_same_size_remote_change(
         lambda plan, path: uploads.append(path) or True,
     )
     monkeypatch.setattr(
-        'baccy.upload._remote_hash', lambda destination, target: '0' * 64
+        'baccy.upload._remote_hash',
+        lambda destination, target: (
+            hashlib.sha256(b'audio').hexdigest() if uploads else '0' * 64
+        ),
     )
 
     results = publish_sessions(
@@ -534,7 +672,7 @@ def test_verified_sync_detects_same_size_remote_change(
     )
 
     assert [result.status for result in results] == ['uploaded']
-    assert uploads == [session / 'audio.flac']
+    assert len(uploads) == 1
 
 
 def test_verified_sync_accepts_matching_remote_content(

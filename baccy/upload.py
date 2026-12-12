@@ -3,18 +3,22 @@ import json
 import logging
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 from botocore.exceptions import BotoCoreError, ClientError
 
 from . import models, upload_plan
 from .catalog import Catalog
+from .copy import sha256
 from .match import MatchExpression
+from .recs import open_session_file
 from .s3 import s3_client, s3_transfer_config
 from .ssh import SSH_OPTIONS
 
@@ -41,20 +45,20 @@ def publish_sessions(
     expressions = {rule.name: MatchExpression(rule.match) for rule in settings.uploads}
     remote_targets: dict[str, dict[str, int]] = {}
     artifacts: list[upload_plan.ArtifactPlan] = []
-    session_roots: list[Path] = []
+    incomplete_projects: set[str] = set()
     scanned = 0
     for source in sources:
         with catalog.staging():
             journals = sorted(source.root.glob('**/session-record.jsonl'))
         for journal in journals:
-            if journal.is_symlink():
-                continue
-            if directories is not None and not any(
-                journal.is_relative_to(directory) for directory in directories
-            ):
-                continue
             relative_session = journal.parent.relative_to(source.root)
             if not relative_session.parts:
+                continue
+            project_root = source.root / relative_session.parts[0]
+            if directories is not None and not any(
+                project_root.is_relative_to(d) or d.is_relative_to(project_root)
+                for d in directories
+            ):
                 continue
             scanned += 1
             if on_scan is not None:
@@ -69,11 +73,12 @@ def publish_sessions(
                 expressions,
                 catalog,
                 dry_run,
-                sync,
             )
             artifacts.extend(plans)
-            session_roots.extend([journal.parent] * len(plans))
+            if failures:
+                incomplete_projects.add(project_name)
             results.extend(failures)
+    upload_plan.retain_sources(artifacts)
     with catalog.staging():
         pages = [
             (page, landing_page.upload)
@@ -87,8 +92,15 @@ def publish_sessions(
         for plan in [*artifacts, *(page for page, _ in pages)]
     )
     incomplete_audio: set[tuple[str, str, PurePosixPath]] = set()
-    for plan, session_root in zip(artifacts, session_roots, strict=True):
+    selected_groups: set[tuple[str, str, PurePosixPath]] = set()
+    for plan in artifacts:
         group = (plan.project, plan.rule.name, plan.target.parent)
+        if directories is not None and not any(
+            plan.session_root.is_relative_to(d) for d in directories
+        ):
+            incomplete_audio.add(group)
+            continue
+        selected_groups.add(group)
         key = (
             upload_plan._destination_identity(plan.destination),
             plan.target.as_posix(),
@@ -108,7 +120,6 @@ def publish_sessions(
         try:
             outcome = _materialize_and_upload(
                 plan,
-                session_root,
                 catalog,
                 dry_run,
                 sync,
@@ -135,6 +146,8 @@ def publish_sessions(
             )
             incomplete_audio.add(group)
     for plan, upload_name in pages:
+        if (plan.project, upload_name, plan.target.parent) not in selected_groups:
+            continue
         key = (
             upload_plan._destination_identity(plan.destination),
             plan.target.as_posix(),
@@ -146,7 +159,10 @@ def publish_sessions(
                 )
             )
             continue
-        if (plan.project, upload_name, plan.target.parent) in incomplete_audio:
+        if (
+            plan.project in incomplete_projects
+            or (plan.project, upload_name, plan.target.parent) in incomplete_audio
+        ):
             results.append(
                 _landing_page_result(
                     plan, 'deferred', 'linked audio upload is incomplete'
@@ -178,7 +194,6 @@ def _publish_session(
     expressions: dict[str, MatchExpression],
     catalog: Catalog,
     dry_run: bool,
-    sync: bool,
 ) -> tuple[list[upload_plan.ArtifactPlan], list[models.FileResult]]:
     try:
         with catalog.staging():
@@ -214,8 +229,6 @@ def _publish_session(
             project_name,
             settings,
             expressions,
-            sync,
-            catalog,
         )
 
 
@@ -248,7 +261,9 @@ def _materialize_and_upload_landing_page(
                 )
         if metadata_matches:
             return [_landing_page_result(plan, 'unchanged')]
-    elif catalog.latest(plan.project, Path(plan.identity), 'landing_page') is not None:
+    elif (
+        record := catalog.latest_target(destination_id, plan.target.as_posix())
+    ) and record.get('relative_path') == plan.identity:
         return [_landing_page_result(plan, 'unchanged')]
     if on_write is not None:
         on_write(_landing_page_result(plan, 'writing'))
@@ -256,6 +271,8 @@ def _materialize_and_upload_landing_page(
     try:
         with catalog.staging():
             uploaded = _upload_landing_page(plan, path)
+            if verify and _remote_hash(plan.destination, plan.target) != sha256(path):
+                raise OSError('uploaded page checksum mismatch')
     except (BotoCoreError, ClientError, OSError, subprocess.SubprocessError) as error:
         return [_landing_page_result(plan, 'failed', str(error))]
     if sync:
@@ -315,7 +332,6 @@ def _upload_landing_page(plan: upload_plan.LandingPagePlan, path: Path) -> bool:
 
 def _materialize_and_upload(
     plan: upload_plan.ArtifactPlan,
-    session_root: Path,
     catalog: Catalog,
     dry_run: bool,
     sync: bool,
@@ -323,16 +339,12 @@ def _materialize_and_upload(
     on_write: Callable[[models.FileResult], None] | None,
     verify: bool,
 ) -> list[models.FileResult]:
-    source = session_root / plan.segment.path
-    if not source.is_file():
-        return _record_failure(
-            catalog,
-            plan.project,
-            Path(plan.identity),
-            'completed source backup is missing',
-            dry_run,
-        )
     destination_id = upload_plan._destination_identity(plan.destination)
+    record = catalog.latest_target(destination_id, plan.target.as_posix())
+    revision = upload_plan.source_revision(plan)
+    if not sync or (verify and not dry_run):
+        with catalog.staging():
+            plan = upload_plan.identify(plan, revision, record)
     if dry_run:
         return [
             models.FileResult(
@@ -347,10 +359,9 @@ def _materialize_and_upload(
             with catalog.staging():
                 remote_targets[destination_id] = _remote_targets(plan.destination)
         targets = remote_targets[destination_id]
-        record = catalog.latest_target(destination_id, plan.target.as_posix())
-        source_stat = source.stat()
+
         expected_size = (
-            source_stat.st_size
+            revision[2]
             if plan.rule.encoding.format == 'source'
             else record.get('artifact_size')
             if record is not None
@@ -363,8 +374,9 @@ def _materialize_and_upload(
             else remote_size > 0
         )
         if record is not None and (
-            record.get('size') != source_stat.st_size
-            or record.get('mtime_ns') != source_stat.st_mtime_ns
+            record.get('source_revision') != revision
+            or upload_plan.identify(plan, revision, record).identity
+            != record.get('relative_path')
         ):
             metadata_matches = False
         if (
@@ -377,15 +389,10 @@ def _materialize_and_upload(
                     plan.destination, plan.target
                 ) == record.get('relative_path')
         if metadata_matches and verify:
-            artifact = _materialize(plan, source, catalog)
-            try:
-                with catalog.staging():
-                    metadata_matches = upload_plan._source_hash(
-                        artifact
-                    ) == _remote_hash(plan.destination, plan.target)
-            finally:
-                if plan.rule.encoding.format == 'mp3':
-                    artifact.unlink(missing_ok=True)
+            with _artifact(plan, catalog) as artifact, catalog.staging():
+                metadata_matches = sha256(artifact) == _remote_hash(
+                    plan.destination, plan.target
+                )
         if metadata_matches:
             return [
                 models.FileResult(
@@ -395,7 +402,10 @@ def _materialize_and_upload(
                     destination=_display_destination(plan.destination),
                 )
             ]
-    elif _matches_catalog(catalog, plan.project, Path(plan.identity), source):
+        if not plan.source_hash:
+            with catalog.staging():
+                plan = upload_plan.identify(plan, revision, record)
+    elif record and record.get('relative_path') == plan.identity:
         return [
             models.FileResult(
                 source=plan.project, relative_path=Path(plan.target), status='unchanged'
@@ -411,14 +421,23 @@ def _materialize_and_upload(
             )
         )
     try:
-        artifact = _materialize(plan, source, catalog)
-        try:
+        with _artifact(plan, catalog) as artifact:
             artifact_size = artifact.stat().st_size
             with catalog.staging():
                 uploaded = _upload(plan, artifact)
-        finally:
-            if plan.rule.encoding.format == 'mp3':
-                artifact.unlink(missing_ok=True)
+                if verify and _remote_hash(plan.destination, plan.target) != sha256(
+                    artifact
+                ):
+                    raise OSError('uploaded audio checksum mismatch')
+        if upload_plan.source_revision(plan) != revision:
+            return [
+                models.FileResult(
+                    source=plan.project,
+                    relative_path=Path(plan.target),
+                    status='deferred',
+                    detail='source changed during upload',
+                )
+            ]
     except (BotoCoreError, ClientError, OSError, subprocess.SubprocessError) as error:
         return _record_failure(
             catalog, plan.project, Path(plan.identity), str(error), dry_run
@@ -427,20 +446,19 @@ def _materialize_and_upload(
         remote_targets[destination_id][plan.target.as_posix()] = artifact_size
     status = 'uploaded' if uploaded else 'unchanged'
     try:
-        stat = source.stat()
         event: dict[str, object] = {
             'source': plan.project,
             'relative_path': plan.identity,
-            'size': stat.st_size,
-            'mtime_ns': stat.st_mtime_ns,
+            'size': revision[2],
+            'mtime_ns': revision[3],
+            'source_revision': revision,
+            'source_hash': plan.source_hash,
             'operation': 'upload',
             'result': status,
             'destination': destination_id,
             'target': plan.target.as_posix(),
             'artifact_size': artifact_size,
         }
-        if not sync:
-            event['source_hash'] = plan.source_hash
         if uploaded:
             event.update(
                 {'rule': plan.rule.name, 'encoding': plan.rule.encoding.model_dump()}
@@ -466,6 +484,23 @@ def _materialize_and_upload(
     ]
 
 
+@contextmanager
+def _artifact(plan: upload_plan.ArtifactPlan, catalog: Catalog) -> Generator[Path]:
+    # External tools reopen their inputs by name. Give them a private verified snapshot.
+    with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+        source = plan.session_root / plan.segment.path
+        snapshot = Path(directory) / source.name
+        with catalog.staging():
+            with (
+                open_session_file(plan.session_root, source) as stream,
+                snapshot.open('xb') as output,
+            ):
+                shutil.copyfileobj(stream, output)
+            if sha256(snapshot) != plan.source_hash:
+                raise OSError(f'source changed before publication: {source}')
+        yield _materialize(plan, snapshot, catalog)
+
+
 def _materialize(
     plan: upload_plan.ArtifactPlan, source: Path, catalog: Catalog
 ) -> Path:
@@ -473,11 +508,9 @@ def _materialize(
         return source
     extension = plan.rule.encoding.format
     if extension == 'mp3':
-        with tempfile.NamedTemporaryFile(
-            dir='/tmp', suffix='.mp3', delete=False
-        ) as file:
-            temporary = Path(file.name)
-        output = temporary
+        temporary = output = source.parent / 'encoded.mp3'
+        if output == source:
+            temporary = output = source.parent / 'converted.mp3'
     else:
         output = (
             catalog.path.parent / 'artifacts' / plan.identity / f'artifact.{extension}'
@@ -539,17 +572,6 @@ def _upload_s3(
 ) -> bool:
     client = s3_client(destination)
     key = '/'.join(part for part in (destination.prefix, target.as_posix()) if part)
-    try:
-        existing = client.head_object(Bucket=destination.bucket, Key=key)
-    except ClientError as error:
-        if error.response['Error'].get('Code') not in {'404', 'NoSuchKey', 'NotFound'}:
-            raise
-    else:
-        if (
-            existing.get('Metadata', {}).get('baccy-identity') == identity
-            and existing.get('ContentLength') == path.stat().st_size
-        ):
-            return False
     extra = {'Metadata': {'baccy-identity': identity}}
     arguments = {'ExtraArgs': extra}
     client.upload_file(
@@ -629,18 +651,6 @@ def _run(command: list[str]) -> None:
     )
     if result.returncode:
         raise OSError(result.stderr.decode(errors='replace').strip())
-
-
-def _matches_catalog(
-    catalog: Catalog, project: str, identity: Path, source: Path
-) -> bool:
-    if (record := catalog.latest(project, identity, 'upload')) is None:
-        return False
-    stat = source.stat()
-    return (
-        record.get('size') == stat.st_size
-        and record.get('mtime_ns') == stat.st_mtime_ns
-    )
 
 
 def _display_destination(destination: models.Destination) -> str:
