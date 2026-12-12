@@ -57,7 +57,7 @@ def import_recs(
     ):
         if (settings.backup_root / 'rename-progress.json').exists():
             raise ValueError('a rename is pending; rerun the original rename command')
-        catalog = Catalog(settings.backup_root, lock.staging)
+        catalog = Catalog(settings.backup_root, lock.without_archive_lock)
         catalog.compact_if_needed()
         return _import_sessions(
             directories,
@@ -82,7 +82,7 @@ def _import_sessions(
     for directory in directories:
         if on_progress is not None:
             on_progress(f'scanning {directory} for sessions')
-        with catalog.staging() if catalog is not None else nullcontext():
+        with catalog.without_archive_lock() if catalog is not None else nullcontext():
             sessions = _sessions(directory)
         for index, session in enumerate(sessions, 1):
             project_name = (
@@ -184,7 +184,7 @@ def _stage_session(
         prefix='.baccy-import-', dir=backup_root
     ) as temporary_directory:
         staged = Path(temporary_directory) / session.name
-        with catalog.staging():
+        with catalog.without_archive_lock():
             shutil.copytree(session, staged, symlinks=True, copy_function=copy_file)
             _verify_session(session, staged)
         if destination.is_symlink() or destination.exists():

@@ -16,16 +16,9 @@ from baccy.importer import _verify_session, import_recs
 from baccy.models import PathSource, Settings
 
 
-class NoNetworkDiscovery:
-    new_machines: list[object] = []
-
-    def discover(self) -> list[object]:
-        return []
-
-
 @pytest.fixture(autouse=True)
 def disable_network_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr('baccy.backup.NetworkDiscovery', NoNetworkDiscovery)
+    monkeypatch.setattr('baccy.backup.NetworkDiscovery.discover', lambda self: [])
 
 
 def _settings(

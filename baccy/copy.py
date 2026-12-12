@@ -81,7 +81,7 @@ def _copy_snapshot(
     ensure_destination_parent(backup_root, backup_root)
     temporary = None
     try:
-        with catalog.staging():
+        with catalog.without_archive_lock():
             temporary, digest = _snapshot(candidate.path, before, backup_root)
         if temporary is None:
             return _result(candidate, 'deferred', digest)
@@ -187,7 +187,7 @@ def commit_snapshot(
         if destination.is_symlink() or not destination.is_file():
             raise OSError(f'destination is not a regular file: {destination}')
         if current[2] == before.st_size:
-            with catalog.staging():
+            with catalog.without_archive_lock():
                 identical = sha256(destination) == digest
             if destination_state(destination) != current:
                 return _result(

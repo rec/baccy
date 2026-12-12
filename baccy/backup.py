@@ -5,6 +5,7 @@ import fcntl
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from typing import TextIO
 
 from . import models
@@ -20,13 +21,14 @@ def run_backup(
     settings: models.Settings,
     dry_run: bool = False,
     network: NetworkDiscovery | None = None,
+    network_only: bool = False,
     recognize: Callable[[list[models.RecognizedSource]], None] | None = None,
     recognize_machines: Callable[[list[models.RecognizedSource]], None] | None = None,
     on_write: Callable[[models.FileResult], None] | None = None,
 ) -> models.BackupSummary:
     _validate_config_roots(settings)
-    resolved, unavailable = resolve_sources(settings.sources)
-    if settings.discover_removable:
+    resolved, unavailable = resolve_sources([] if network_only else settings.sources)
+    if settings.discover_removable and not network_only:
         removable = discover_removable_sources(settings.backup_root, resolved)
         resolved.extend(removable)
     else:
@@ -69,6 +71,13 @@ def run_backup(
                 for source in network_sources
             ]
         )
+    if (
+        network_only
+        and not network_sources
+        and not discovery.probe_failures
+        and not discovery.unavailable_sources
+    ):
+        return models.BackupSummary.from_results([])
     if dry_run:
         return _run_candidates(
             settings,
@@ -80,8 +89,10 @@ def run_backup(
             on_write=on_write,
         )
     with (
-        BackupLock(settings.backup_root, wait=True, publication=True),
-        BackupLock(settings.backup_root, wait=True) as lock,
+        BackupLock(
+            settings.backup_root, stop=discovery.stopping, wait=True, publication=True
+        ),
+        BackupLock(settings.backup_root, stop=discovery.stopping, wait=True) as lock,
     ):
         if (settings.backup_root / 'rename-progress.json').exists():
             return models.BackupSummary.from_results(
@@ -134,8 +145,8 @@ def _run_candidates(
                 detail=f'SSH probe of {machine.host} failed: {detail}',
             )
         )
-    catalog = Catalog(settings.backup_root, lock.staging if lock else None)
-    with catalog.staging():
+    catalog = Catalog(settings.backup_root, lock.without_archive_lock if lock else None)
+    with catalog.without_archive_lock():
         candidates = [
             candidate.model_copy(update={'project': _project_name(candidate)})
             for source in resolved
@@ -145,6 +156,8 @@ def _run_candidates(
         catalog.compact_if_needed()
     storage_exhausted = False
     for candidate in candidates:
+        if network.stopping.is_set():
+            break
         try:
             result = (
                 preview_candidate(
@@ -211,15 +224,19 @@ def _run_candidates(
             and not dry_run
         ):
             catalog.append_deferred(result.source, result.relative_path, result.detail)
-    if network_sources and network.stopping.is_set():
-        return models.BackupSummary.from_results(results, discovered=len(candidates))
-    for result in publish_sessions(
-        _upload_sources(settings.backup_root),
-        settings,
-        dry_run,
-        on_write=on_write,
-        catalog=catalog,
-    ):
+    publication = (
+        []
+        if network.stopping.is_set() or not settings.uploads
+        else publish_sessions(
+            _upload_sources(settings.backup_root),
+            settings,
+            dry_run,
+            on_write=on_write,
+            catalog=catalog,
+            stop=network.stopping,
+        )
+    )
+    for result in publication:
         results.append(result)
         if (
             result.status == 'deferred'
@@ -257,33 +274,57 @@ def _project_name(candidate: models.Candidate) -> str | None:
 
 class BackupLock:
     def __init__(
-        self, backup_root: Path, *, wait: bool = False, publication: bool = False
+        self,
+        backup_root: Path,
+        *,
+        wait: bool = False,
+        publication: bool = False,
+        stop: Event | None = None,
     ) -> None:
         self.path = backup_root / ('.publish.lock' if publication else '.lock')
         self.wait = wait
+        self.stop = stop
         self.file: TextIO | None = None
 
     def __enter__(self) -> BackupLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.file = self.path.open('a')
         try:
-            operation = fcntl.LOCK_EX if self.wait else fcntl.LOCK_EX | fcntl.LOCK_NB
-            fcntl.flock(self.file.fileno(), operation)
-        except BlockingIOError as error:
+            self._acquire(self.file.fileno())
+        except (OSError, RuntimeError) as error:
             self.file.close()
             self.file = None
-            raise RuntimeError(f'backup root is already locked: {self.path}') from error
+            if isinstance(error, BlockingIOError):
+                raise RuntimeError(
+                    f'backup root is already locked: {self.path}'
+                ) from error
+            raise
         return self
 
+    def _acquire(self, descriptor: int) -> None:
+        if self.stop is None or not self.wait:
+            fcntl.flock(
+                descriptor,
+                fcntl.LOCK_EX if self.wait else fcntl.LOCK_EX | fcntl.LOCK_NB,
+            )
+            return
+        while not self.stop.is_set():
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                self.stop.wait(0.1)
+        raise RuntimeError('backup stopped while waiting for archive lock')
+
     @contextmanager
-    def staging(self) -> Generator[None]:
+    def without_archive_lock(self) -> Generator[None]:
         assert self.file is not None
         descriptor = self.file.fileno()
         fcntl.flock(descriptor, fcntl.LOCK_UN)
         try:
             yield
         finally:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            self._acquire(descriptor)
             if (self.path.parent / 'rename-progress.json').exists():
                 raise ValueError(
                     'a rename is pending; rerun the original rename command'

@@ -112,18 +112,18 @@ def main(argv: list[str] | None = None) -> int:
             prefix += 1
         else:
             break
-    globals = arguments[:prefix]
+    global_args = arguments[:prefix]
     arguments = arguments[prefix:]
     if arguments and arguments[0] in {'-h', '--help'}:
         print(_usage())
         return 0
     try:
-        config, daemon, _ = _config(globals)
+        config, daemon, _ = _config(global_args)
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
-    dry_run, _ = _dry_run(globals)
-    verbose = '--verbose' in globals or '-v' in globals
+    dry_run, _ = _dry_run(global_args)
+    verbose = '--verbose' in global_args or '-v' in global_args
     if not arguments:
         print(_usage())
         return 0
@@ -178,11 +178,12 @@ def _watch(command: WatchCommand, config: Path, dry_run: bool) -> int:
         application = DaemonApplication()
         _configure_daemon_logging()
 
-        def action(value: Settings) -> BackupSummary:
+        def action(value: Settings, network_only: bool = False) -> BackupSummary:
             return run_backup(
                 value,
                 dry_run=dry_run,
                 network=network,
+                network_only=network_only,
                 recognize=(
                     application.record_recognized_sources if value.verbose else None
                 ),
@@ -198,6 +199,8 @@ def _watch(command: WatchCommand, config: Path, dry_run: bool) -> int:
                 settings,
                 stop=network.stopping,
                 trigger=application.sync_requested,
+                reconcile=lambda value: sync([], value, dry_run, stop=network.stopping),
+                network_action=lambda value: action(value, True),
                 action=action,
                 report=lambda summary: _report(application, summary),
             )
@@ -205,12 +208,15 @@ def _watch(command: WatchCommand, config: Path, dry_run: bool) -> int:
             application.close()
     else:
 
-        def action(value: Settings) -> BackupSummary:
-            return run_backup(value, dry_run=dry_run, network=network)
+        def action(value: Settings, network_only: bool = False) -> BackupSummary:
+            return run_backup(
+                value, dry_run=dry_run, network=network, network_only=network_only
+            )
 
         watch(
             settings,
             stop=network.stopping,
+            network_action=lambda value: action(value, True),
             action=action,
             report=reporter.print,
         )

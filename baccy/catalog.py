@@ -15,12 +15,12 @@ class Catalog:
     def __init__(
         self,
         root: Path,
-        staging: Callable[[], AbstractContextManager[None]] | None = None,
+        without_archive_lock: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> None:
         self.path = root / 'events.jsonl'
         self.snapshot_path = root / 'catalog.json'
         self.previous_path = root / 'events.previous.jsonl'
-        self._staging = staging
+        self._without_archive_lock = without_archive_lock
         self._event_count = 0
         self._latest, self._deferred, self._targets = self._load_state()
 
@@ -44,13 +44,13 @@ class Catalog:
             self._compact()
 
     @contextmanager
-    def staging(self) -> Generator[None]:
-        if self._staging is None:
+    def without_archive_lock(self) -> Generator[None]:
+        if self._without_archive_lock is None:
             yield
             return
         before = self._revision()
         try:
-            with self._staging():
+            with self._without_archive_lock():
                 yield
         finally:
             if self._revision() != before:

@@ -1,4 +1,5 @@
 from pathlib import Path
+from threading import Event
 
 from .backup import BackupLock
 from .catalog import Catalog
@@ -11,6 +12,7 @@ def sync(
     settings: Settings,
     dry_run: bool = False,
     verify: bool = False,
+    stop: Event | None = None,
 ) -> BackupSummary:
     root = (settings.backup_root / 'audio').resolve()
     selected = [_directory(root, directory) for directory in directories]
@@ -28,8 +30,10 @@ def sync(
         )
     else:
         with (
-            BackupLock(settings.backup_root, publication=True),
-            BackupLock(settings.backup_root, wait=True) as lock,
+            BackupLock(
+                settings.backup_root, publication=True, wait=stop is not None, stop=stop
+            ),
+            BackupLock(settings.backup_root, wait=True, stop=stop) as lock,
         ):
             if (settings.backup_root / 'rename-progress.json').exists():
                 raise ValueError(
@@ -41,8 +45,9 @@ def sync(
                 dry_run=False,
                 sync=True,
                 directories=selected or None,
-                catalog=Catalog(settings.backup_root, lock.staging),
+                catalog=Catalog(settings.backup_root, lock.without_archive_lock),
                 verify=verify,
+                stop=stop,
             )
     return BackupSummary.from_results(results)
 

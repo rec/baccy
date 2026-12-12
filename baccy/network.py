@@ -220,7 +220,7 @@ def _backup_network_source(
     results: list[FileResult] = []
     for root in dict.fromkeys([*source.extra_roots, Path('recs')]):
         try:
-            with catalog.staging():
+            with catalog.without_archive_lock():
                 files.extend(_recs_files(run, source.host, root))
         except OSError as error:
             detail = f'{root}: {error}'
@@ -369,7 +369,7 @@ def _backup_remote_file(
     )
     temporary = Path(name)
     try:
-        with os.fdopen(descriptor, 'wb') as output, catalog.staging():
+        with os.fdopen(descriptor, 'wb') as output, catalog.without_archive_lock():
             result = _ssh(
                 run,
                 source.host,

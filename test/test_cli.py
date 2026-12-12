@@ -10,16 +10,9 @@ from baccy.cli import main
 from baccy.rename import RenameFile
 
 
-class NoNetworkDiscovery:
-    new_machines: list[object] = []
-
-    def discover(self) -> list[object]:
-        return []
-
-
 @pytest.fixture(autouse=True)
 def disable_network_discovery(monkeypatch: MonkeyPatch) -> None:
-    monkeypatch.setattr('baccy.backup.NetworkDiscovery', NoNetworkDiscovery)
+    monkeypatch.setattr('baccy.backup.NetworkDiscovery.discover', lambda self: [])
 
 
 def test_global_config_selects_backup_settings(

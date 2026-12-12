@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from threading import Event
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -36,6 +37,7 @@ def publish_sessions(
     catalog: Catalog | None = None,
     on_scan: Callable[[int], None] | None = None,
     verify: bool = False,
+    stop: Event | None = None,
 ) -> list[models.FileResult]:
     if catalog is None:
         catalog = Catalog(settings.backup_root)
@@ -48,9 +50,11 @@ def publish_sessions(
     incomplete_projects: set[str] = set()
     scanned = 0
     for source in sources:
-        with catalog.staging():
+        with catalog.without_archive_lock():
             journals = sorted(source.root.glob('**/session-record.jsonl'))
         for journal in journals:
+            if stop is not None and stop.is_set():
+                return results
             relative_session = journal.parent.relative_to(source.root)
             if not relative_session.parts:
                 continue
@@ -79,7 +83,7 @@ def publish_sessions(
                 incomplete_projects.add(project_name)
             results.extend(failures)
     upload_plan.retain_sources(artifacts)
-    with catalog.staging():
+    with catalog.without_archive_lock():
         pages = [
             (page, landing_page.upload)
             for landing_page in settings.landing_pages
@@ -94,6 +98,8 @@ def publish_sessions(
     incomplete_audio: set[tuple[str, str, PurePosixPath]] = set()
     selected_groups: set[tuple[str, str, PurePosixPath]] = set()
     for plan in artifacts:
+        if stop is not None and stop.is_set():
+            return results
         group = (plan.project, plan.rule.name, plan.target.parent)
         if directories is not None and not any(
             plan.session_root.is_relative_to(d) for d in directories
@@ -146,6 +152,8 @@ def publish_sessions(
             )
             incomplete_audio.add(group)
     for plan, upload_name in pages:
+        if stop is not None and stop.is_set():
+            return results
         if (plan.project, upload_name, plan.target.parent) not in selected_groups:
             continue
         key = (
@@ -196,7 +204,7 @@ def _publish_session(
     dry_run: bool,
 ) -> tuple[list[upload_plan.ArtifactPlan], list[models.FileResult]]:
     try:
-        with catalog.staging():
+        with catalog.without_archive_lock():
             segments = upload_plan._completed_segments(
                 session_root / 'session-record.jsonl'
             )
@@ -220,7 +228,7 @@ def _publish_session(
     ]
     if missing:
         return [], missing
-    with catalog.staging():
+    with catalog.without_archive_lock():
         return upload_plan._artifact_plans(
             segments,
             source_name,
@@ -247,7 +255,7 @@ def _materialize_and_upload_landing_page(
         return [_landing_page_result(plan, 'would_upload')]
     destination_id = upload_plan._destination_identity(plan.destination)
     if sync:
-        with catalog.staging():
+        with catalog.without_archive_lock():
             if destination_id not in remote_targets:
                 remote_targets[destination_id] = _remote_targets(plan.destination)
             remote_size = remote_targets[destination_id].get(plan.target.as_posix())
@@ -269,7 +277,7 @@ def _materialize_and_upload_landing_page(
         on_write(_landing_page_result(plan, 'writing'))
     path = _materialize_landing_page(plan, catalog.path.parent)
     try:
-        with catalog.staging():
+        with catalog.without_archive_lock():
             uploaded = _upload_landing_page(plan, path)
             if verify and _remote_hash(plan.destination, plan.target) != sha256(path):
                 raise OSError('uploaded page checksum mismatch')
@@ -343,7 +351,7 @@ def _materialize_and_upload(
     record = catalog.latest_target(destination_id, plan.target.as_posix())
     revision = upload_plan.source_revision(plan)
     if not sync or (verify and not dry_run):
-        with catalog.staging():
+        with catalog.without_archive_lock():
             plan = upload_plan.identify(plan, revision, record)
     if dry_run:
         return [
@@ -356,7 +364,7 @@ def _materialize_and_upload(
         ]
     if sync:
         if destination_id not in remote_targets:
-            with catalog.staging():
+            with catalog.without_archive_lock():
                 remote_targets[destination_id] = _remote_targets(plan.destination)
         targets = remote_targets[destination_id]
 
@@ -384,12 +392,12 @@ def _materialize_and_upload(
             and isinstance(plan.destination, models.S3Destination)
             and (record is not None)
         ):
-            with catalog.staging():
+            with catalog.without_archive_lock():
                 metadata_matches = _remote_s3_identity(
                     plan.destination, plan.target
                 ) == record.get('relative_path')
         if metadata_matches and verify:
-            with _artifact(plan, catalog) as artifact, catalog.staging():
+            with _artifact(plan, catalog) as artifact, catalog.without_archive_lock():
                 metadata_matches = sha256(artifact) == _remote_hash(
                     plan.destination, plan.target
                 )
@@ -403,7 +411,7 @@ def _materialize_and_upload(
                 )
             ]
         if not plan.source_hash:
-            with catalog.staging():
+            with catalog.without_archive_lock():
                 plan = upload_plan.identify(plan, revision, record)
     elif record and record.get('relative_path') == plan.identity:
         return [
@@ -423,7 +431,7 @@ def _materialize_and_upload(
     try:
         with _artifact(plan, catalog) as artifact:
             artifact_size = artifact.stat().st_size
-            with catalog.staging():
+            with catalog.without_archive_lock():
                 uploaded = _upload(plan, artifact)
                 if verify and _remote_hash(plan.destination, plan.target) != sha256(
                     artifact
@@ -490,7 +498,7 @@ def _artifact(plan: upload_plan.ArtifactPlan, catalog: Catalog) -> Generator[Pat
     with tempfile.TemporaryDirectory(dir='/tmp') as directory:
         source = plan.session_root / plan.segment.path
         snapshot = Path(directory) / source.name
-        with catalog.staging():
+        with catalog.without_archive_lock():
             with (
                 open_session_file(plan.session_root, source) as stream,
                 snapshot.open('xb') as output,
@@ -529,7 +537,7 @@ def _materialize(
         else:
             command.extend(['-c:a', 'flac'])
         command.append(str(temporary))
-        with catalog.staging():
+        with catalog.without_archive_lock():
             subprocess.run(
                 command,
                 capture_output=True,
