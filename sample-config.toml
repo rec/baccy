@@ -1,0 +1,6 @@
+discover_removable = true
+recording_tracks_allowed = 4
+poll_seconds = 60.0
+stability_seconds = 60.0
+s3_max_bandwidth = 1000000
+verbose = true

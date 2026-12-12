@@ -4,6 +4,15 @@
         <loc>https://rec.github.io/baccy/</loc>
       </url>
       <url>
+        <loc>https://rec.github.io/baccy/backup/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/baccy/import/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/baccy/publish/</loc>
+      </url>
+      <url>
         <loc>https://rec.github.io/baccy/reference/baccy/</loc>
       </url>
       <url>
@@ -26,6 +35,9 @@
       </url>
       <url>
         <loc>https://rec.github.io/baccy/reference/baccy/copy/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/baccy/reference/baccy/destination_checks/</loc>
       </url>
       <url>
         <loc>https://rec.github.io/baccy/reference/baccy/discovery/</loc>
@@ -64,9 +76,6 @@
         <loc>https://rec.github.io/baccy/reference/baccy/scan/</loc>
       </url>
       <url>
-        <loc>https://rec.github.io/baccy/reference/baccy/server_test/</loc>
-      </url>
-      <url>
         <loc>https://rec.github.io/baccy/reference/baccy/service_cli/</loc>
       </url>
       <url>
@@ -76,6 +85,9 @@
         <loc>https://rec.github.io/baccy/reference/baccy/sync/</loc>
       </url>
       <url>
+        <loc>https://rec.github.io/baccy/reference/baccy/transport/</loc>
+      </url>
+      <url>
         <loc>https://rec.github.io/baccy/reference/baccy/upload/</loc>
       </url>
       <url>
@@ -83,5 +95,11 @@
       </url>
       <url>
         <loc>https://rec.github.io/baccy/reference/baccy/watch/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/baccy/restore/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/baccy/watch/</loc>
       </url>
 </urlset>
