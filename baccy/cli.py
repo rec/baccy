@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
@@ -184,15 +185,27 @@ def _watch(command: WatchCommand, config: Path, dry_run: bool) -> int:
     if os.environ.get('BACCY_DAEMON') == '1':
         application = DaemonApplication()
         _configure_daemon_logging()
+        pass_kind = 'backup'
+
+        def reconcile(value: Settings) -> BackupSummary:
+            nonlocal pass_kind
+            pass_kind = 'sync'
+            return sync([], value, dry_run, stop=network.stopping)
 
         def action(value: Settings, network_only: bool = False) -> BackupSummary:
+            nonlocal pass_kind
+            pass_kind = 'network' if network_only else 'backup'
             return run_backup(
                 value,
                 dry_run=dry_run,
                 network=network,
                 network_only=network_only,
                 recognize=(
-                    application.record_recognized_sources if value.verbose else None
+                    partial(
+                        application.record_recognized_sources, network_only=network_only
+                    )
+                    if value.verbose
+                    else None
                 ),
                 recognize_machines=(
                     application.record_recognized_machines if value.verbose else None
@@ -206,10 +219,10 @@ def _watch(command: WatchCommand, config: Path, dry_run: bool) -> int:
                 settings,
                 stop=network.stopping,
                 trigger=application.sync_requested,
-                reconcile=lambda value: sync([], value, dry_run, stop=network.stopping),
+                reconcile=reconcile,
                 network_action=lambda value: action(value, True),
                 action=action,
-                report=lambda summary: _report(application, summary),
+                report=lambda summary: _report(application, summary, pass_kind),
             )
         finally:
             application.close()
@@ -429,11 +442,11 @@ def _summary_exit_code(summary: BackupSummary) -> int:
     return 3 if summary.deferred else 0
 
 
-def _report(application: Application, summary: BackupSummary) -> None:
+def _report(application: Application, summary: BackupSummary, pass_kind: str) -> None:
     summary = _visible_summary(summary, False)
     for result in summary.results:
         _print_daemon_result(result)
-    application.record_summary(summary)
+    application.record_summary(summary, pass_kind=pass_kind)
 
 
 def _report_write(result: FileResult) -> None:

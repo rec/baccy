@@ -123,7 +123,9 @@ class Application(Reccy):
             ):
                 shutil.rmtree(release)
 
-    def record_recognized_sources(self, sources: list[RecognizedSource]) -> None:
+    def record_recognized_sources(
+        self, sources: list[RecognizedSource], *, network_only: bool = False
+    ) -> None:
         recognized = {source.source: source for source in sources}
         for source in recognized.values():
             if source.source not in self._recognized_sources:
@@ -133,15 +135,22 @@ class Application(Reccy):
                     'recognized %s %s; starting backup', source.kind, source.label
                 )
                 self._pending_completions.add(source.source)
+        if network_only:
+            recognized.update(
+                {k: v for k, v in self._recognized_sources.items() if v.kind == 'disk'}
+            )
+        self._pending_completions.intersection_update(recognized)
         self._recognized_sources = recognized
 
     def record_recognized_machines(self, machines: list[RecognizedSource]) -> None:
         for machine in machines:
             if machine.source not in self._recognized_machines:
                 _LOGGER.info('recognized machine %s', machine.label)
-                self._recognized_machines.add(machine.source)
+        self._recognized_machines = {m.source for m in machines}
 
-    def record_summary(self, summary: BackupSummary) -> None:
+    def record_summary(
+        self, summary: BackupSummary, *, pass_kind: str = 'backup'
+    ) -> None:
         self._summary = summary
         failures = [result for result in summary.results if result.status == 'failed']
         fingerprints = {
@@ -167,6 +176,12 @@ class Application(Reccy):
                     in new_failures
                 ]
             )
+        if pass_kind != 'backup':
+            fingerprints.update(
+                f
+                for f in self._notified_failures
+                if pass_kind == 'sync' or not f[0].startswith('network-')
+            )
         self._notified_failures = fingerprints
         completed: set[str] = set()
         incomplete = {
@@ -174,8 +189,13 @@ class Application(Reccy):
             for result in summary.results
             if result.status in {'failed', 'unavailable', 'deferred'}
         }
+        if pass_kind == 'sync' or 'watch' in incomplete:
+            self.publish_status()
+            return
         for source in sorted(self._pending_completions - incomplete):
             if (recognized := self._recognized_sources.get(source)) is not None:
+                if pass_kind == 'network' and recognized.kind != 'machine':
+                    continue
                 notify(f'Backup complete for {recognized.kind} {recognized.label}.')
                 _LOGGER.info(
                     'backup complete for %s %s', recognized.kind, recognized.label

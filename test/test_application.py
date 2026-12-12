@@ -206,7 +206,10 @@ def test_application_notifies_recognized_disk_and_completion(
     application.start()
     try:
         application.record_recognized_sources([source])
-        application.record_summary(BackupSummary())
+        application.record_summary(BackupSummary(), pass_kind='sync')
+        application.record_recognized_sources([], network_only=True)
+        application.record_summary(BackupSummary(), pass_kind='network')
+        assert len(notifications) == 1
         application.record_recognized_sources([source])
         application.record_summary(BackupSummary())
     finally:

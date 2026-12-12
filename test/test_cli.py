@@ -157,7 +157,9 @@ def test_daemon_watch_logs_each_file_as_json(
         def close(self) -> None:
             pass
 
-        def record_summary(self, summary: models.BackupSummary) -> None:
+        def record_summary(
+            self, summary: models.BackupSummary, *, pass_kind: str
+        ) -> None:
             summaries.append(summary)
 
     def run_watch(settings: object, **kwargs: object) -> None:

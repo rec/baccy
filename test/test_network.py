@@ -194,7 +194,7 @@ def test_network_discovery_rechecks_ssh_machines_without_recs() -> None:
     discovery = NetworkDiscovery(run)
 
     assert discovery.discover() == []
-    assert [machine.host for machine in discovery.new_machines] == ['pi.local']
+    assert [m.host for m in discovery.machines.values()] == ['pi.local']
     assert [source.host for source in discovery.discover()] == ['pi.local']
     assert attempts == 2
 
@@ -467,7 +467,6 @@ def test_network_recs_backup_is_available_for_project_upload(
             self.run = subprocess.run
             self.verbose = False
             self.stopping = Event()
-            self.new_machines: list[object] = []
 
         def discover(self) -> list[NetworkRecsSource]:
             return [source]
@@ -564,3 +563,36 @@ def test_large_network_listing_crosses_read_boundaries(
         network=monitored_network(run),
     )
     assert result.would_copy == total
+
+
+def test_network_backup_defers_active_audio_even_below_track_limit(
+    tmp_path: Path, monitored_network: Callable[..., NetworkDiscovery]
+) -> None:
+    journal = b'{"type":"file_started","stream_id":"mic","path":"audio.flac"}\n'
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        data = b''
+        if command[0] == 'arp':
+            data = b'? (pi.local) at aa:bb:cc:dd:ee:ff on en0'
+        elif 'find . -type f' in command[-1]:
+            data = (
+                b'./p/s/audio.flac\x001\x005\x00./p/s/session-record.jsonl\x001\x00'
+                + str(len(journal)).encode()
+                + b'\x00'
+            )
+        elif 'mtime=$(stat' in command[-1]:
+            data = f'1 {len(journal)}'.encode()
+        elif 'exec cat' in command[-1]:
+            assert (
+                base64.b64encode(b'recs/p/s/session-record.jsonl').decode()
+                in command[-1]
+            )
+            cast(BinaryIO, kwargs['stdout']).write(journal)
+        return subprocess.CompletedProcess(command, 0, data, b'')
+
+    result = run_backup(
+        Settings(backup_root=tmp_path, discover_removable=False),
+        network=monitored_network(run),
+    )
+    assert result.copied == result.deferred == 1
+    assert not (tmp_path / 'audio/p/s/audio.flac').exists()

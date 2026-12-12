@@ -47,7 +47,7 @@ def run_backup(
                 models.RecognizedSource(
                     source=machine.name, label=machine.host, kind='machine'
                 )
-                for machine in discovery.new_machines
+                for machine in discovery.machines.values()
             ]
         )
     if recognize is not None:

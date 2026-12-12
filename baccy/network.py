@@ -89,13 +89,11 @@ class NetworkDiscovery:
         self.rejected: set[str] = set()
         self.retry_after: dict[str, float] = {}
         self.machines: dict[str, NetworkMachine] = {}
-        self.new_machines: list[NetworkMachine] = []
         self.sources: dict[str, NetworkRecsSource] = {}
         self.unavailable_sources: list[NetworkRecsSource] = []
         self.probe_failures: list[tuple[NetworkMachine, str]] = []
 
     def discover(self) -> list[NetworkRecsSource]:
-        self.new_machines = []
         self.probe_failures = []
         active: list[NetworkRecsSource] = []
         pending: list[tuple[str, str]] = []
@@ -147,7 +145,6 @@ class NetworkDiscovery:
                     ):
                         machine = NetworkMachine(mac=mac, host=host)
                         self.machines[mac] = machine
-                        self.new_machines.append(machine)
                         self._log('network SSH accepted for %s (%s)', host, mac)
                     if result.returncode == 0:
                         source = NetworkRecsSource(mac=mac, host=host)
