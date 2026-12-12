@@ -147,11 +147,14 @@ def _run_candidates(
         )
     catalog = Catalog(settings.backup_root, lock.without_archive_lock if lock else None)
     with catalog.without_archive_lock():
-        candidates = [
-            candidate.model_copy(update={'project': _project_name(candidate)})
-            for source in resolved
-            for candidate in scan(source)
-        ]
+        candidates = []
+        for source in resolved:
+            errors = list(source.discovery_errors)
+            candidates.extend(scan(source, errors))
+            results.extend(
+                models.FileResult(source=source.source.name, status='failed', detail=e)
+                for e in errors
+            )
     if not dry_run:
         catalog.compact_if_needed()
     storage_exhausted = False
@@ -260,16 +263,6 @@ def _upload_sources(root: Path) -> list[models.ResolvedSource]:
             root=root / 'audio',
         ),
     ]
-
-
-def _project_name(candidate: models.Candidate) -> str | None:
-    for parent in candidate.path.parents:
-        if not parent.is_relative_to(candidate.source.root):
-            break
-        if (parent / 'session-record.jsonl').is_file():
-            relative_session = parent.relative_to(candidate.source.root)
-            return relative_session.parts[0] if relative_session.parts else None
-    return None
 
 
 class BackupLock:

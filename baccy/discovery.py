@@ -70,8 +70,9 @@ def discover_removable_sources(
         normalized_uuid = uuid.casefold()
         if normalized_uuid in seen_uuids:
             continue
-        selections = _automatic_selections(mount)
-        if not selections:
+        errors: list[str] = []
+        selections = _automatic_selections(mount, errors)
+        if not selections and not errors:
             continue
         volume_name = data.get('VolumeName')
         source = models.VolumeSource(
@@ -81,7 +82,12 @@ def discover_removable_sources(
             expected_name=volume_name if isinstance(volume_name, str) else mount.name,
         )
         sources.append(
-            models.ResolvedSource(source=source, root=mount, selections=selections)
+            models.ResolvedSource(
+                source=source,
+                root=mount,
+                selections=selections,
+                discovery_errors=errors,
+            )
         )
         seen_uuids.add(normalized_uuid)
     return sources
@@ -104,7 +110,11 @@ def _resolve_volume(
         if data.get('VolumeUUID') != source.uuid:
             continue
         root = mount / source.relative_path
-        return root if root.is_dir() else None
+        return (
+            root
+            if root.is_dir() and root.resolve().is_relative_to(mount.resolve())
+            else None
+        )
     return None
 
 
@@ -133,7 +143,9 @@ def _is_removable(data: dict[str, object]) -> bool:
     )
 
 
-def _automatic_selections(root: Path) -> list[models.SourceSelection]:
+def _automatic_selections(
+    root: Path, errors: list[str]
+) -> list[models.SourceSelection]:
     selections = [
         models.SourceSelection(
             relative_root=directory.relative_to(root),
@@ -143,7 +155,7 @@ def _automatic_selections(root: Path) -> list[models.SourceSelection]:
     ]
     selections.extend(
         models.SourceSelection(relative_root=directory.relative_to(root))
-        for directory in _recs_session_directories(root)
+        for directory in _recs_session_directories(root, errors)
     )
     return selections
 
@@ -159,20 +171,21 @@ def _camera_directories(root: Path) -> list[Path]:
         return []
 
 
-def _recs_session_directories(root: Path) -> list[Path]:
+def _recs_session_directories(root: Path, errors: list[str]) -> list[Path]:
     pending = [root]
     sessions: list[Path] = []
     while pending:
         directory = pending.pop()
         try:
             children = sorted(directory.iterdir(), key=lambda p: p.name)
-        except (FileNotFoundError, PermissionError):
+        except OSError as error:
+            errors.append(f'{directory}: {error}')
             continue
         if any(
             not path.is_symlink()
             and path.name == 'session-record.jsonl'
             and path.is_file()
-            and _is_recs_marker(path)
+            and _is_recs_marker(path, errors)
             for path in children
         ):
             sessions.append(directory)
@@ -185,11 +198,14 @@ def _recs_session_directories(root: Path) -> list[Path]:
     return sessions
 
 
-def _is_recs_marker(path: Path) -> bool:
+def _is_recs_marker(path: Path, errors: list[str]) -> bool:
     try:
         with path.open() as file:
             value = json.loads(file.readline())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except OSError as error:
+        errors.append(f'{path}: {error}')
+        return False
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return False
     return isinstance(value, dict) and value.get('type') == 'header'
 

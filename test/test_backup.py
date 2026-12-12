@@ -443,3 +443,86 @@ def test_backup_repairs_same_size_damage_and_rejects_link(tmp_path: Path) -> Non
     target.symlink_to(original)
     assert run_backup(settings).failed == 1
     assert original.read_bytes() == b'good'
+
+
+@pytest.mark.parametrize('names', [('one', 'two'), ('two', 'one')])
+def test_distinct_cards_cannot_mix_sessions(
+    tmp_path: Path, names: tuple[str, str]
+) -> None:
+    for name in names:
+        session = tmp_path / name / 'project/session'
+        session.mkdir(parents=True)
+        (session / 'session-record.jsonl').write_text('{"type":"header"}\n')
+        (session / 'audio.flac').write_text(name)
+    backup = tmp_path / 'backup'
+    first, second = names
+
+    def settings(name: str) -> Settings:
+        return Settings(
+            backup_root=backup,
+            discover_removable=False,
+            stability_seconds=0,
+            sources=[PathSource(kind='path', name=name, path=tmp_path / name)],
+        )
+
+    assert run_backup(settings(first)).copied == 2
+    (tmp_path / second / 'project/session/extra.wav').write_bytes(b'other')
+    result = run_backup(settings(second))
+    assert result.unchanged == 1
+    assert result.failed == 2
+    archived = backup / 'audio/project/session'
+    assert (archived / 'audio.flac').read_text() == first
+    assert not (archived / 'extra.wav').exists()
+
+
+def test_filtered_journal_still_protects_recording(tmp_path: Path) -> None:
+    root = tmp_path / 'card'
+    root.mkdir()
+    (root / 'session-record.jsonl').write_text(
+        '{"type":"file_started","stream_id":"mic","path":"audio.flac"}\n'
+    )
+    (root / 'audio.flac').write_bytes(b'audio')
+    settings = Settings(
+        backup_root=tmp_path / 'backup',
+        discover_removable=False,
+        stability_seconds=0,
+        sources=[PathSource(kind='path', name='one', path=root, include=['*.flac'])],
+    )
+    assert run_backup(settings).deferred == 1
+
+
+def test_unreadable_directory_does_not_hide_readable_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'card'
+    denied = root / 'denied'
+    denied.mkdir(parents=True)
+    (root / 'readable').write_text('ok')
+    original = Path.iterdir
+
+    def listing(path: Path) -> list[Path]:
+        if path == denied:
+            raise PermissionError('denied')
+        return list(original(path))
+
+    monkeypatch.setattr(Path, 'iterdir', listing)
+    result = run_backup(_settings(root, tmp_path / 'backup'))
+    assert result.failed == result.copied == 1
+
+
+def test_imported_session_is_not_owned_by_backup_source(tmp_path: Path) -> None:
+    root = tmp_path / 'input'
+    session = root / 'concert/session'
+    session.mkdir(parents=True)
+    (session / 'session-record.jsonl').write_text(
+        '{"type":"header","project_name":"concert"}\n'
+    )
+    audio = session / 'audio.wav'
+    audio.write_bytes(b'old')
+    settings = _settings(root, tmp_path / 'backup')
+    assert import_recs([root], settings, True, None).copied == 1
+    audio.write_bytes(b'new')
+    assert run_backup(settings).failed == 1
+    assert (
+        settings.backup_root / 'audio/concert/session/audio.wav'
+    ).read_bytes() == b'old'

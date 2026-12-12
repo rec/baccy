@@ -3,6 +3,8 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
+
 from baccy.discovery import discover_removable_sources, resolve_sources
 from baccy.models import PathSource, ResolvedSource, VolumeSource
 from baccy.scan import scan
@@ -165,3 +167,25 @@ def _diskutil(
         )
 
     return run
+
+
+@pytest.mark.parametrize('path', ['../other', '/outside'])
+def test_volume_selection_must_be_relative(path: str) -> None:
+    with pytest.raises(ValueError, match='relative'):
+        VolumeSource(
+            kind='volume', name='card', uuid='expected', relative_path=Path(path)
+        )
+
+
+def test_volume_selection_cannot_follow_link_off_card(tmp_path: Path) -> None:
+    volumes = tmp_path / 'Volumes'
+    card = volumes / 'card'
+    card.mkdir(parents=True)
+    (card / 'link').symlink_to(tmp_path)
+    source = VolumeSource(
+        kind='volume', name='card', uuid='expected', relative_path=Path('link')
+    )
+    assert resolve_sources([source], volumes, _diskutil(card='expected')) == (
+        [],
+        [source],
+    )

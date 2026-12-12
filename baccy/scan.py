@@ -6,10 +6,13 @@ from .models import Candidate, ResolvedSource
 from .recs import files_being_written
 
 
-def scan(source: ResolvedSource) -> list[Candidate]:
+def scan(source: ResolvedSource, errors: list[str] | None = None) -> list[Candidate]:
     candidates: dict[Path, Candidate] = {}
+    sessions: set[Path] = set()
     for selection in source.selections:
-        for path in _files(source.root / selection.relative_root):
+        for path in _files(source.root / selection.relative_root, errors):
+            if path.name == 'session-record.jsonl':
+                sessions.add(path.parent)
             relative_path = path.relative_to(source.root)
             if selection.extensions is not None and (
                 path.suffix.casefold() not in selection.extensions
@@ -23,26 +26,41 @@ def scan(source: ResolvedSource) -> list[Candidate]:
                 relative_path=relative_path,
                 priority=_priority(path),
             )
-    active = _active_recs_audio(candidates.values())
+    active = _active_recs_audio(sessions, candidates.values())
     return sorted(
         [
-            candidate.model_copy(update={'active': candidate.path.resolve() in active})
-            for candidate in candidates.values()
+            c.model_copy(
+                update={
+                    'active': c.path.resolve() in active,
+                    'session': next(
+                        (
+                            p.relative_to(source.root)
+                            for p in c.path.parents
+                            if p in sessions and p != source.root
+                        ),
+                        None,
+                    ),
+                }
+            )
+            for c in candidates.values()
         ],
         key=lambda c: (c.priority, c.relative_path.as_posix()),
     )
 
 
-def _files(directory: Path) -> Iterable[Path]:
+def _files(directory: Path, errors: list[str] | None) -> Iterable[Path]:
     try:
         children = sorted(directory.iterdir(), key=lambda p: p.name)
-    except (FileNotFoundError, PermissionError):
+    except OSError as error:
+        if errors is None:
+            raise
+        errors.append(f'{directory}: {error}')
         return
     for path in children:
         if path.is_symlink():
             continue
         if path.is_dir():
-            yield from _files(path)
+            yield from _files(path, errors)
         elif path.is_file():
             yield path
 
@@ -64,19 +82,19 @@ def _priority(path: Path) -> int:
     return 2
 
 
-def _active_recs_audio(candidates: Collection[Candidate]) -> set[Path]:
+def _active_recs_audio(
+    sessions: set[Path], candidates: Collection[Candidate]
+) -> set[Path]:
     values = candidates
     active: set[Path] = set()
-    for candidate in values:
-        if candidate.path.name != 'session-record.jsonl':
-            continue
+    for session in sessions:
         try:
-            active.update(files_being_written(candidate.path.parent))
+            active.update(files_being_written(session))
         except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
             active.update(
                 value.path.resolve()
                 for value in values
-                if value.path.is_relative_to(candidate.path.parent)
+                if value.path.is_relative_to(session)
                 and value.path.suffix.casefold() in {'.wav', '.flac'}
             )
     return {path for path in active if path.suffix.casefold() in {'.wav', '.flac'}}

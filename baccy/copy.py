@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .catalog import Catalog
-from .models import Candidate, FileResult
+from .models import Candidate, FileResult, NetworkSource, VolumeSource
 from .recs import open_session_file
 
 _CHUNK_SIZE = 1024 * 1024
@@ -195,11 +195,31 @@ def commit_snapshot(
                 )
             if identical:
                 status = 'unchanged'
+    relative = destination.relative_to(backup_root)
+    source = candidate.source.source
+    owner = source_owner(candidate)
+    session = (
+        Path('audio') / candidate.session if candidate.session is not None else None
+    )
+    if relative.parts[0] == 'audio':
+        existing = catalog.audio_owner(relative)
+        if existing not in {f'legacy:{source.name}', owner} and (
+            existing is not None or current is not None
+        ):
+            if status == 'unchanged':
+                return _result(candidate, status)
+            return _result(
+                candidate,
+                'failed',
+                'archive conflict: different or unknown recording source',
+            )
     if status == 'copied':
         os.replace(temporary, destination)
     catalog.append(
         {
-            'source': candidate.source.source.name,
+            'source': source.name,
+            'owner': owner,
+            'session': session.as_posix() if session is not None else None,
             'relative_path': candidate.relative_path.as_posix(),
             'size': before.st_size,
             'mtime_ns': before.st_mtime_ns,
@@ -211,6 +231,15 @@ def commit_snapshot(
         }
     )
     return _result(candidate, status)
+
+
+def source_owner(candidate: Candidate) -> str:
+    source = candidate.source.source
+    if isinstance(source, NetworkSource):
+        return f'network:{source.mac}:{candidate.source.root}'
+    if isinstance(source, VolumeSource):
+        return f'volume:{source.uuid.casefold()}'
+    return f'path:{source.name}:{candidate.source.root.resolve()}'
 
 
 def destination_state(path: Path) -> tuple[int, int, int, int] | None:
@@ -225,7 +254,7 @@ def _matches_catalog(
     candidate: Candidate, source: os.stat_result, backup_root: Path, catalog: Catalog
 ) -> bool:
     record = catalog.latest(candidate.source.source.name, candidate.relative_path)
-    if record is None:
+    if record is None or record.get('owner') != source_owner(candidate):
         return False
     if (
         record.get('size') != source.st_size
@@ -252,7 +281,9 @@ def ensure_destination_parent(backup_root: Path, parent: Path) -> None:
 
 
 def _destination(candidate: Candidate, backup_root: Path) -> Path:
-    if candidate.project is not None:
+    if candidate.session is not None or isinstance(
+        candidate.source.source, NetworkSource
+    ):
         return backup_root / 'audio' / candidate.relative_path
     return (
         backup_root / 'photo' / candidate.source.source.name / candidate.relative_path

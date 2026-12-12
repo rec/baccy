@@ -22,6 +22,7 @@ from .copy import (
     ensure_destination_parent,
     matches_destination,
     sha256,
+    source_owner,
 )
 from .models import Candidate, FileResult, NetworkSource, ResolvedSource
 from .recs import files_being_written
@@ -261,6 +262,11 @@ def _backup_network_source(
                 FileResult(source=source.name, status='failed', detail=detail)
             )
     counts = Counter(f.relative_path for f in files)
+    sessions = {
+        f.relative_path.parent
+        for f in files
+        if f.relative_path.name == 'session-record.jsonl'
+    }
     active: set[Path] = set()
     uncertain: set[Path] = set()
     files.sort(key=lambda f: f.relative_path.name != 'session-record.jsonl')
@@ -293,7 +299,13 @@ def _backup_network_source(
             continue
         try:
             result = _backup_remote_file(
-                source, file, backup_root, catalog, dry_run, run
+                source,
+                file,
+                backup_root,
+                catalog,
+                dry_run,
+                run,
+                next((p for p in file.relative_path.parents if p in sessions), None),
             )
         except BackupPaused as error:
             results.append(
@@ -428,11 +440,11 @@ def _backup_remote_file(
     catalog: Catalog,
     dry_run: bool,
     run: Callable[..., subprocess.CompletedProcess[bytes]],
+    session: Path | None,
 ) -> FileResult:
-    project = file.relative_path.parts[0]
-    candidate = _candidate(source, file, project)
+    candidate = _candidate(source, file, session)
     destination = backup_root / 'audio' / file.relative_path
-    if _matches_catalog(source, file, destination, catalog):
+    if _matches_catalog(candidate, file, destination, catalog):
         return _result(candidate, 'unchanged')
     if dry_run:
         return _result(candidate, 'would_copy')
@@ -477,29 +489,30 @@ def _backup_remote_file(
 
 
 def _candidate(
-    source: NetworkRecsSource, file: RemoteFile, project: str | None
+    source: NetworkRecsSource, file: RemoteFile, session: Path | None
 ) -> Candidate:
     network_source = NetworkSource(
         kind='network', name=source.name, mac=source.mac, host=source.host
     )
     return Candidate(
-        source=ResolvedSource(source=network_source, root=Path('/network')),
+        source=ResolvedSource(source=network_source, root=file.root),
         path=Path('/network') / file.relative_path,
         relative_path=file.relative_path,
         priority=0,
-        project=project,
+        session=session,
     )
 
 
 def _matches_catalog(
-    source: NetworkRecsSource,
+    candidate: Candidate,
     file: RemoteFile,
     destination: Path,
     catalog: Catalog,
 ) -> bool:
-    record = catalog.latest(source.name, file.relative_path)
+    record = catalog.latest(candidate.source.source.name, file.relative_path)
     return (
         record is not None
+        and record.get('owner') == source_owner(candidate)
         and record.get('size') == file.size
         and record.get('mtime_ns') == file.mtime_ns
         and matches_destination(destination, record)

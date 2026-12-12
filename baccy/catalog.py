@@ -29,6 +29,32 @@ class Catalog:
     ) -> dict[str, object] | None:
         return self._latest.get((operation, source, relative_path.as_posix()))
 
+    def audio_owner(self, destination: Path) -> str | None:
+        return next(
+            (
+                self._owners[p]
+                for p in (destination, *destination.parents)
+                if p in self._owners
+            ),
+            None,
+        )
+
+    def _index_owner(self, event: dict[str, object]) -> None:
+        if event.get('operation') == 'import':
+            self._owners[Path(str(event['relative_path']))] = 'import'
+        elif (
+            event.get('operation', 'backup') == 'backup'
+            and isinstance(destination := event.get('destination'), str)
+            and destination.startswith('audio/')
+        ):
+            path = Path(destination)
+            owner = str(event.get('owner', f'legacy:{event["source"]}'))
+            self._owners[path] = owner
+            if isinstance(session := event.get('session'), str) and session != 'audio':
+                self._owners[Path(session)] = owner
+            elif path.name == 'session-record.jsonl' and len(path.parts) > 2:
+                self._owners[path.parent] = owner
+
     def latest_target(self, destination: str, target: str) -> dict[str, object] | None:
         return self._targets.get((destination, target))
 
@@ -75,6 +101,7 @@ class Catalog:
             return
         key = (str(event.get('operation', 'backup')), source, relative_path)
         if event.get('result') in {'copied', 'uploaded', 'unchanged'}:
+            self._index_owner(event)
             self._latest[key] = event
             self._deferred.discard(key)
             if isinstance(event.get('destination'), str) and isinstance(
@@ -134,6 +161,7 @@ class Catalog:
         set[tuple[str, str, str]],
         dict[tuple[str, str], dict[str, object]],
     ]:
+        self._owners: dict[Path, str] = {}
         latest: dict[tuple[str, str, str], dict[str, object]] = {}
         deferred: set[tuple[str, str, str]] = set()
         targets: dict[tuple[str, str], dict[str, object]] = {}
@@ -145,6 +173,7 @@ class Catalog:
                     str(value['source']),
                     str(value['relative_path']),
                 )
+                self._index_owner(value)
                 latest[key] = value
             deferred = {tuple(key) for key in snapshot['deferred']}
             for value in snapshot['targets']:

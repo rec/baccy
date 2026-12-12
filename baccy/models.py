@@ -25,6 +25,12 @@ class PathSource(BaseModel, frozen=True):
         return value
 
 
+def _relative_root(value: Path) -> Path:
+    if value.is_absolute() or '..' in value.parts:
+        raise ValueError('source selection root must be relative')
+    return value
+
+
 class VolumeSource(BaseModel, frozen=True):
     kind: Literal['volume']
     name: str
@@ -40,6 +46,11 @@ class VolumeSource(BaseModel, frozen=True):
         if not value or '/' in value or value in {'.', '..'}:
             raise ValueError('source name must be a non-empty path component')
         return value
+
+    @field_validator('relative_path')
+    @classmethod
+    def validate_path(cls, value: Path) -> Path:
+        return _relative_root(value)
 
     @field_validator('uuid')
     @classmethod
@@ -268,14 +279,13 @@ class SourceSelection(BaseModel, frozen=True):
     @field_validator('relative_root')
     @classmethod
     def validate_relative_root(cls, value: Path) -> Path:
-        if value.is_absolute() or '..' in value.parts:
-            raise ValueError('source selection root must be relative')
-        return value
+        return _relative_root(value)
 
 
 class ResolvedSource(BaseModel, frozen=True):
     source: Source
     root: Path
+    discovery_errors: list[str] = Field(default_factory=list)
     selections: list[SourceSelection] = Field(
         default_factory=lambda: [SourceSelection()]
     )
@@ -287,7 +297,7 @@ class Candidate(BaseModel, frozen=True):
     relative_path: Path
     priority: int
     active: bool = False
-    project: str | None = None
+    session: Path | None = None
 
 
 class FileResult(BaseModel, frozen=True):
