@@ -7,8 +7,9 @@ from typing import Annotated
 
 import tyro
 from pydantic import BaseModel
+from ufor.journal import audio_stream_id, is_audio_record
 
-from baccy.recs import check_offline, is_audio_record, journal_revision
+from baccy.recs import check_offline, journal_revision
 
 
 class RepairCommand(BaseModel, frozen=True):
@@ -246,7 +247,7 @@ def _audio_records(
     audio: Path, path: str
 ) -> tuple[dict[str, object], dict[str, object]]:
     source, track, channels, timestamp = _audio_details(audio)
-    stream_id = f'audio:{source}:{track}'
+    stream_id = audio_stream_id(source, track)
     start = {
         'type': 'file_started',
         'timestamp': timestamp,

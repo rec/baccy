@@ -9,17 +9,18 @@ from pathlib import Path, PurePosixPath
 from jinja2 import Template
 from pydantic import BaseModel
 from reccy.paths import legal_url_path
+from ufor.journal import (
+    apply_file_event,
+    audio_stream_parts,
+    is_audio_record,
+    stored_count,
+)
 
 from . import models
 from .catalog import Catalog
 from .copy import sha256
 from .match import MatchExpression
-from .recs import (
-    audio_stream_parts,
-    is_audio_record,
-    open_session_file,
-    requires_quantity,
-)
+from .recs import open_session_file
 from .s3 import s3_endpoint_url
 
 _LOGGER = logging.getLogger(__name__)
@@ -95,7 +96,7 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
     source_details: dict[str, tuple[str, int]] = {}
     clock_rates: dict[str, int] = {}
     segments: list[Segment] = []
-    require_quantity = False
+    version: object = None
     with open_session_file(journal.parent, journal) as file:
         for line in file:
             if not line.endswith(b'\n'):
@@ -105,7 +106,7 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
                 raise ValueError(f'invalid recs record in {journal}')
             record_type = value.get('type')
             if record_type == 'header':
-                require_quantity = requires_quantity(value)
+                version = value.get('version')
                 continue
             if record_type == 'source_online':
                 _record_source_details(value, source_details)
@@ -121,22 +122,20 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
                 continue
             if not isinstance(stream_id, str) or not isinstance(path, str):
                 raise ValueError(f'invalid audio lifecycle record in {journal}')
-            identity = stream_id, path
-            if record_type == 'file_started':
-                starts[identity] = value
-            elif record_type == 'file_discarded':
-                starts.pop(identity, None)
-            elif (start := starts.pop(identity, None)) is not None:
-                # Imported zero-length placeholders predate measured quantities.
-                placeholder = start.get('frame_count') == value.get('frame_count') == 0
+            if (
+                start := apply_file_event(starts, record_type, stream_id, path, value)
+            ) is not None:
+                # The import repair tool adds zero-length placeholders to old journals.
+                quantity = value.get('quantity_count')
                 if (
-                    require_quantity
-                    and not placeholder
-                    and value.get('quantity_count') is None
+                    quantity is None
+                    and start.get('frame_count') == value.get('frame_count') == 0
                 ):
-                    raise ValueError(
-                        f'Finished file has no quantity count: {path} in {journal}'
-                    )
+                    quantity = 0
+                try:
+                    frames = stored_count(version, quantity, value.get('frame_count'))
+                except ValueError as error:
+                    raise ValueError(f'{error}: {path} in {journal}') from error
                 if (
                     segment := _segment(
                         start,
@@ -144,6 +143,7 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
                         journal,
                         source_details,
                         clock_rates,
+                        frames,
                         warn_zero_frames,
                     )
                 ) is not None:
@@ -190,16 +190,13 @@ def _segment(
     journal: Path,
     source_details: dict[str, tuple[str, int]],
     clock_rates: dict[str, int],
+    frames: int,
     warn_zero_frames: bool,
 ) -> Segment | None:
     path = start.get('path')
     timestamp = start.get('timestamp')
     source = start.get('source')
     channels = start.get('source_channels')
-    # Modern frame_count is a timeline position. Legacy repairs stored file length.
-    frames = finish.get('quantity_count')
-    if frames is None:
-        frames = finish.get('frame_count')
     sample_rate = finish.get('sample_rate', start.get('sample_rate'))
     track = start.get('track_name')
     format_name = start.get('format', finish.get('format'))
@@ -228,8 +225,6 @@ def _segment(
         or not isinstance(source, str)
         or not isinstance(channels, list)
         or not all(isinstance(channel, int) and channel > 0 for channel in channels)
-        or type(frames) is not int
-        or frames < 0
         or not isinstance(sample_rate, int)
         or sample_rate <= 0
         or not isinstance(format_name, str)

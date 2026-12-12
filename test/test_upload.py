@@ -5,10 +5,10 @@ from pathlib import Path
 import pytest
 from botocore.exceptions import ClientError
 from pydantic import ValidationError
+from ufor.journal import audio_stream_parts
 
 from baccy.match import MatchExpression
 from baccy.models import PathSource, ResolvedSource, Settings
-from baccy.recs import audio_stream_parts
 from baccy.upload import publish_sessions
 
 
