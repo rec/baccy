@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from threading import Event
 
 from botocore.exceptions import BotoCoreError, ClientError
+from reccy.runtime.files import atomic_output
 
 from . import models, transport, upload_plan
 from .catalog import Catalog
@@ -547,18 +548,13 @@ def _materialize(
         return source
     extension = plan.rule.encoding.format
     if extension == 'mp3':
-        temporary = output = source.parent / 'encoded.mp3'
+        output = source.parent / 'encoded.mp3'
         if output == source:
-            temporary = output = source.parent / 'converted.mp3'
+            output = source.parent / 'converted.mp3'
     else:
         assert cached is not None
         output = cached
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            dir=output.parent, suffix=f'.{extension}', delete=False
-        ) as file:
-            temporary = Path(file.name)
-    try:
+    with atomic_output(output) as temporary:
         command = ['ffmpeg', '-y', '-i', str(source)]
         if extension == 'mp3':
             command.extend(['-b:a', f'{plan.rule.encoding.bitrate_kbps}k'])
@@ -573,11 +569,6 @@ def _materialize(
                 check=True,
                 timeout=_COMMAND_TIMEOUT_SECONDS,
             )
-        if extension != 'mp3':
-            temporary.replace(output)
-    except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
-        temporary.unlink(missing_ok=True)
-        raise
     return output
 
 

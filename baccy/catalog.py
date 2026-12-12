@@ -1,11 +1,12 @@
 import json
 import logging
 import os
-import tempfile
 import time
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+
+from reccy.runtime.files import atomic_output
 
 _LOGGER = logging.getLogger(__name__)
 _COMPACT_AFTER = 10_000
@@ -118,14 +119,9 @@ class Catalog:
             'deferred': [list(key) for key in sorted(self._deferred)],
             'targets': list(self._targets.values()),
         }
-        with tempfile.NamedTemporaryFile(
-            mode='w', dir=self.path.parent, prefix='catalog-', delete=False
-        ) as file:
-            temporary = Path(file.name)
-            json.dump(snapshot, file, separators=(',', ':'))
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, self.snapshot_path)
+        with atomic_output(self.snapshot_path, sync=True) as temporary:
+            with temporary.open('w') as file:
+                json.dump(snapshot, file, separators=(',', ':'))
         os.replace(self.path, self.previous_path)
         self.path.touch()
         self._event_count = 0
