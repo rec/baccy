@@ -3,7 +3,9 @@ import signal
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +13,29 @@ from pytest import CaptureFixture, MonkeyPatch
 from reccy.services.models import StatusResult
 
 from baccy.cli import main
+from baccy.service_cli import installation_lock
+
+
+@pytest.fixture(autouse=True)
+def service_home(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setenv('HOME', str(tmp_path))
+
+
+def test_installation_waits_for_previous_release_cleanup() -> None:
+    waiting = Event()
+
+    def second() -> None:
+        waiting.set()
+        with installation_lock():
+            pass
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with installation_lock():
+            task = executor.submit(second)
+            assert waiting.wait(timeout=2)
+            with pytest.raises(TimeoutError):
+                task.result(timeout=0.1)
+        task.result(timeout=2)
 
 
 def test_service_commands_print_toml(
@@ -26,6 +51,7 @@ def test_service_commands_print_toml(
             return StatusResult(installed=True, running=True, details='ready')
 
     monkeypatch.setattr('baccy.service_cli.Application', ServiceApplication)
+    monkeypatch.setattr('baccy.cli.Application', ServiceApplication)
 
     exit_code = main(['service', 'status'])
 
@@ -76,11 +102,13 @@ def test_service_install_waits_for_daemon_and_schedules_sync(
     monkeypatch.setattr('baccy.service_cli.Application', ServiceApplication)
     monkeypatch.setattr('baccy.service_cli.rpc.Client', Client)
 
-    global_flags = ['--config', str(tmp_path / 'baccy.toml')]
+    monkeypatch.chdir(tmp_path)
+    global_flags = ['--config', 'baccy.toml']
     if verbose_flag is not None:
         global_flags.append(verbose_flag)
     assert main([*global_flags, *command]) == 0
-    assert installed == [['--config', str(tmp_path / 'baccy.toml'), 'watch']]
+    monkeypatch.chdir(tmp_path.parent)
+    assert installed == [['--config', str(tmp_path.resolve() / 'baccy.toml'), 'watch']]
     assert calls == ['status', 'status', 'sync']
     assert status_requests == (0 if verbose_flag is None else 1)
     captured = capsys.readouterr()

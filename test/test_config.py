@@ -95,7 +95,7 @@ def test_default_backup_root_uses_main_drive_home(tmp_path: Path) -> None:
 def test_load_or_default_uses_defaults_when_standard_file_is_missing(
     tmp_path: Path,
 ) -> None:
-    settings = config.load_or_default(config.default_config_path(tmp_path), tmp_path)
+    settings = config.load_or_default(home=tmp_path)
 
     assert settings.backup_root == tmp_path / 'baccy'
     assert settings.sources == []
@@ -106,6 +106,8 @@ def test_load_or_default_uses_defaults_when_standard_file_is_missing(
 def test_load_or_default_rejects_missing_explicit_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         config.load_or_default(tmp_path / 'missing.toml', tmp_path)
+    with pytest.raises(FileNotFoundError):
+        config.load_or_default(config.default_config_path(tmp_path), tmp_path)
 
 
 def test_settings_reject_duplicate_source_names() -> None:

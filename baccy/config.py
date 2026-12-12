@@ -23,10 +23,10 @@ def load(path: Path) -> Settings:
         return Settings.model_validate(tomllib.load(file))
 
 
-def load_or_default(path: Path, home: Path | None = None) -> Settings:
-    if path != default_config_path(home):
+def load_or_default(path: Path | None = None, home: Path | None = None) -> Settings:
+    if path is not None:
         return load(path)
     try:
-        return load(path)
+        return load(default_config_path(home))
     except FileNotFoundError:
         return default_settings(home)

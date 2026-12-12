@@ -452,3 +452,14 @@ def test_backup_command_without_configuration_uses_main_drive(
     assert exit_code == 0
     assert capsys.readouterr().out == 'recs-session/session-record.jsonl\n'
     assert destination.read_text() == '{"type":"header"}\n'
+
+
+def test_deleted_daemon_config_never_falls_back_to_discovery(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv('HOME', str(tmp_path))
+    path = tmp_path / 'Library/Application Support/baccy/config.toml'
+    monkeypatch.setattr('baccy.cli._daemon_config', lambda: path)
+    assert main(['backup']) == 1
+    assert str(path) in capsys.readouterr().err
+    assert not (tmp_path / 'baccy').exists()

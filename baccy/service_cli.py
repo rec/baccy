@@ -1,3 +1,4 @@
+import fcntl
 import os
 import signal
 import subprocess
@@ -15,6 +16,7 @@ from pydantic import BaseModel
 from reccy.protocol import ipc, rpc
 
 from .application import Application
+from .config import default_config_path
 
 
 class InstallCommand(BaseModel, frozen=True):
@@ -45,7 +47,7 @@ def service(arguments: list[str], config: Path, dry_run: bool, verbose: bool) ->
         install = tyro.cli(InstallCommand, args=rest, prog='baccy service install')
         completed = False
         output_text = ''
-        with tempfile.TemporaryFile(mode='w+t') as output:
+        with installation_lock(), tempfile.TemporaryFile(mode='w+t') as output:
             try:
                 with _capture_install_output(output):
                     if _install(application, config, install):
@@ -92,10 +94,19 @@ def service(arguments: list[str], config: Path, dry_run: bool, verbose: bool) ->
     return 0
 
 
+@contextmanager
+def installation_lock() -> Generator[None]:
+    path = default_config_path().with_name('install.lock')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def _install(application: Application, config: Path, install: InstallCommand) -> bool:
     try:
         _stop_unresponsive_daemon(application, install.shutdown_wait_seconds)
-        application.install_service(['--config', str(config), 'watch'])
+        application.install_service(['--config', str(config.resolve()), 'watch'])
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f'baccy service installation failed: {error}', file=sys.stderr)
         return False
