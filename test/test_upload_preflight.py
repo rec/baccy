@@ -564,6 +564,11 @@ def test_sync_regenerates_flac_after_source_change(
         lambda plan, path: transfers.append(path.read_bytes()) or True,
     )
     for data in (b'first', b'other', b'first'):
+        if len(transfers) == 2:
+            monkeypatch.setattr(
+                'baccy.upload.write_stream',
+                lambda *args: pytest.fail('cached FLAC should not stage audio'),
+            )
         source.write_bytes(data)
         assert (
             publish_sessions([_source(root)], settings, False, sync=len(transfers) < 2)[
@@ -800,12 +805,51 @@ def test_planning_reuses_more_than_16384_source_revisions(
         reads += 1
         return 'hash'
 
+    catalog = Catalog(tmp_path)
     revision = [1, 2, 3, 4, 5]
     monkeypatch.setattr('baccy.upload_plan.sha256', digest)
     monkeypatch.setattr('baccy.upload_plan.source_revision', lambda plan: revision)
     for _ in range(2):
         retain_sources(plans)
         for plan in plans:
-            identify(plan, revision, None)
+            identify(plan, revision, None, catalog)
         assert reads == len(plans)
     retain_sources([])
+
+
+def test_verified_repair_encodes_and_stages_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'audio'
+    session = root / 'project/session'
+    _session(session, 'audio.wav')
+    (session / 'audio.wav').write_bytes(b'audio')
+    config = _settings(tmp_path).model_dump()
+    config['uploads'][0]['encoding'] = {'format': 'mp3', 'bitrate_kbps': 128}
+    settings = Settings.model_validate(config)
+    encoded: list[Path] = []
+    remote = b'wrong'
+
+    def encode(command: list[str], **kwargs: object) -> None:
+        output = Path(command[-1])
+        output.write_bytes(b'right')
+        encoded.append(output)
+
+    def transfer(plan: ArtifactPlan, path: Path) -> bool:
+        nonlocal remote
+        remote = path.read_bytes()
+        return True
+
+    monkeypatch.setattr('baccy.upload.subprocess.run', encode)
+    monkeypatch.setattr(
+        'baccy.transport.remote_targets', lambda destination: {'project/audio.mp3': 5}
+    )
+    monkeypatch.setattr(
+        'baccy.transport.remote_hash',
+        lambda destination, target: hashlib.sha256(remote).hexdigest(),
+    )
+    monkeypatch.setattr('baccy.transport.upload', transfer)
+    results = publish_sessions([_source(root)], settings, False, sync=True, verify=True)
+    assert results[0].status == 'uploaded'
+    assert len(encoded) == 1 and not encoded[0].exists()
+    assert remote == b'right'

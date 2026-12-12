@@ -102,7 +102,8 @@ class Catalog:
         key = (str(event.get('operation', 'backup')), source, relative_path)
         if event.get('result') in {'copied', 'uploaded', 'unchanged'}:
             self._index_owner(event)
-            self._latest[key] = event
+            if key[0] not in {'upload', 'landing_page'}:
+                self._latest[key] = event
             self._deferred.discard(key)
             if isinstance(event.get('destination'), str) and isinstance(
                 event.get('target'), str
@@ -121,7 +122,7 @@ class Catalog:
             mode='w', dir=self.path.parent, prefix='catalog-', delete=False
         ) as file:
             temporary = Path(file.name)
-            json.dump(snapshot, file, sort_keys=True)
+            json.dump(snapshot, file, separators=(',', ':'))
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, self.snapshot_path)
@@ -168,6 +169,9 @@ class Catalog:
         if self.snapshot_path.exists():
             snapshot = json.loads(self.snapshot_path.read_text())
             for value in snapshot['latest']:
+                # Older snapshots also duplicated publication history in latest.
+                if value.get('operation') in {'upload', 'landing_page'}:
+                    continue
                 key = (
                     str(value.get('operation', 'backup')),
                     str(value['source']),
@@ -234,6 +238,6 @@ def append_event(root: Path, event: dict[str, object]) -> None:
                     file.truncate(offset)
                 else:
                     file.write(b'\n')
-        file.write(json.dumps(event, sort_keys=True).encode() + b'\n')
+        file.write(json.dumps(event, separators=(',', ':')).encode() + b'\n')
         file.flush()
         os.fsync(file.fileno())

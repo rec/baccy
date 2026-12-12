@@ -11,7 +11,7 @@ import pytest
 
 from baccy.backup import BackupLock, run_backup
 from baccy.catalog import Catalog
-from baccy.copy import _write_stream
+from baccy.copy import write_stream
 from baccy.importer import _verify_session, import_recs
 from baccy.models import PathSource, Settings
 
@@ -156,9 +156,9 @@ def test_import_can_publish_while_backup_is_copying(
     ) -> tuple[str, bytes]:
         copying.set()
         assert resume.wait(timeout=10)
-        return _write_stream(input_file, output_file, size)
+        return write_stream(input_file, output_file, size)
 
-    monkeypatch.setattr('baccy.copy._write_stream', pause_copy)
+    monkeypatch.setattr('baccy.copy.write_stream', pause_copy)
     monkeypatch.setattr('baccy.catalog._COMPACT_AFTER', 1)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -253,7 +253,7 @@ def test_interrupted_copy_removes_temporary_file(
     def interrupt(*args: object, **kwargs: object) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr('baccy.copy._write_stream', interrupt)
+    monkeypatch.setattr('baccy.copy.write_stream', interrupt)
     backup = tmp_path / 'backup'
 
     with pytest.raises(KeyboardInterrupt):
@@ -423,7 +423,7 @@ def test_interrupted_journal_growth_preserves_previous_snapshot(
         output_file.write(input_file.read(size - 1))
         raise OSError('interrupted')
 
-    monkeypatch.setattr('baccy.copy._write_stream', short_write)
+    monkeypatch.setattr('baccy.copy.write_stream', short_write)
     assert run_backup(settings).failed == 1
     assert (settings.backup_root / 'photo/source/events.jsonl').read_bytes() == b'{}\n'
 
@@ -498,14 +498,13 @@ def test_unreadable_directory_does_not_hide_readable_siblings(
     denied = root / 'denied'
     denied.mkdir(parents=True)
     (root / 'readable').write_text('ok')
-    original = Path.iterdir
 
-    def listing(path: Path) -> list[Path]:
+    def listing(path: Path) -> object:
         if path == denied:
             raise PermissionError('denied')
-        return list(original(path))
+        return os.scandir(path)
 
-    monkeypatch.setattr(Path, 'iterdir', listing)
+    monkeypatch.setattr('baccy.scan.scandir', listing)
     result = run_backup(_settings(root, tmp_path / 'backup'))
     assert result.failed == result.copied == 1
 

@@ -112,7 +112,7 @@ def _snapshot(
             with os.fdopen(_open_source(source), 'rb') as input_file:
                 if not _same_file(before, os.fstat(input_file.fileno())):
                     return None, 'source changed before copying'
-                digest, last = _write_stream(input_file, output, before.st_size)
+                digest, last = write_stream(input_file, output, before.st_size)
                 output.flush()
                 os.fsync(output.fileno())
         after = source.stat(follow_symlinks=False)
@@ -149,7 +149,7 @@ def _has_complete_final_line(path: Path, size: int) -> bool:
         os.close(descriptor)
 
 
-def _write_stream(
+def write_stream(
     input_file: BinaryIO,
     output_file: BinaryIO,
     size: int,

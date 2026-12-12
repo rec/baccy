@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from reccy.paths import legal_url_path
 
 from . import models
+from .catalog import Catalog
 from .copy import sha256
 from .match import MatchExpression
 from .recs import audio_stream_parts, is_audio_record, open_session_file
@@ -493,7 +494,10 @@ def source_revision(plan: ArtifactPlan) -> list[int]:
 
 
 def identify(
-    plan: ArtifactPlan, revision: list[int], record: dict[str, object] | None
+    plan: ArtifactPlan,
+    revision: list[int],
+    record: dict[str, object] | None,
+    catalog: Catalog,
 ) -> ArtifactPlan:
     path = plan.session_root / plan.segment.path
     if (
@@ -505,7 +509,8 @@ def identify(
     elif (cached := _hashes.get(path)) and cached[0] == revision:
         digest = cached[1]
     else:
-        digest = sha256(path, plan.session_root)
+        with catalog.without_archive_lock():
+            digest = sha256(path, plan.session_root)
         if source_revision(plan) != revision:
             raise OSError(f'source changed during hashing: {path}')
         _hashes[path] = revision, digest
