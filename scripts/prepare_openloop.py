@@ -13,9 +13,9 @@ from urllib.parse import quote
 
 import tyro
 from pydantic import BaseModel
-from reccy.paths import legal_url_path
 
 from baccy.config import default_backup_root
+from baccy.upload_plan import mp3_target
 
 from . import plan_openloop
 
@@ -69,9 +69,7 @@ def main(arguments: list[str] | None = None) -> int:
     except (OSError, ValueError, wave.Error, EOFError) as error:
         sys.exit(str(error))
     except KeyboardInterrupt:
-        sys.exit(
-            'Interrupted; original audio is unchanged; partial staging is retained.'
-        )
+        sys.exit('Interrupted. Original audio is unchanged.')
     return 0
 
 
@@ -105,10 +103,7 @@ def prepare_sessions(
                     file=sys.stderr,
                 )
                 continue
-            mp3 = Path(
-                disc.relative_path.name.rsplit(' + ', maxsplit=1)[-1]
-            ).with_suffix('.mp3')
-            remote = legal_url_path(Path('openLoop') / mp3).as_posix()
+            remote = mp3_target('openLoop', disc.relative_path).as_posix()
             if remote in remote_paths:
                 raise ValueError(f'listening-file destination collision: {remote}')
             remote_paths.add(remote)
@@ -147,30 +142,27 @@ def write_sessions(sessions: list[PreparedSession]) -> None:
         raise OSError(f'insufficient free space: need {needed} bytes')
     for session in sessions:
         session.destination.parent.mkdir(parents=True, exist_ok=True)
-        staged = Path(
-            tempfile.mkdtemp(
-                prefix='.openLoop-preparing-', dir=session.destination.parent
-            )
-        )
-        (staged / 'audio').mkdir()
-        for disc in session.discs:
-            target = staged / disc.relative_path
-            _verify_source(disc)
-            _log('writing', source=str(disc.source), destination=str(target))
-            shutil.copy2(disc.source, target)
-            _verify_source(disc)
-            if target.stat().st_size != disc.size_bytes:
-                raise OSError(f'copied file has incorrect size: {target}')
-            _log('copied', destination=str(target))
-        (staged / '.session-record.pending').write_text(_journal(session))
-        if session.destination.exists() or session.destination.is_symlink():
-            raise FileExistsError(
-                f'prepared session already exists: {session.destination}'
-            )
-        staged.rename(session.destination)
-        (session.destination / '.session-record.pending').rename(
-            session.destination / 'session-record.jsonl'
-        )
+        with tempfile.TemporaryDirectory(
+            prefix='.openLoop-preparing-', dir=session.destination.parent
+        ) as temp:
+            staged = Path(temp) / session.destination.name
+            staged.mkdir()
+            (staged / 'audio').mkdir()
+            for disc in session.discs:
+                target = staged / disc.relative_path
+                _verify_source(disc)
+                _log('writing', source=str(disc.source), destination=str(target))
+                shutil.copy2(disc.source, target)
+                _verify_source(disc)
+                if target.stat().st_size != disc.size_bytes:
+                    raise OSError(f'copied file has incorrect size: {target}')
+                _log('copied', destination=str(target))
+            (staged / 'session-record.jsonl').write_text(_journal(session))
+            if session.destination.exists() or session.destination.is_symlink():
+                raise FileExistsError(
+                    f'prepared session already exists: {session.destination}'
+                )
+            staged.rename(session.destination)
         _log('session_complete', destination=str(session.destination))
 
 

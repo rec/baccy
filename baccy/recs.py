@@ -3,6 +3,7 @@ import os
 import stat
 from io import BufferedReader
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 
 def open_session_file(root: Path, path: Path) -> BufferedReader:
@@ -64,3 +65,45 @@ def files_being_written(directory: Path) -> list[Path]:
     if not has_footer:
         paths.add(journal)
     return sorted(paths)
+
+
+def is_audio_record(record: dict[str, object]) -> bool:
+    stream_id = record.get('stream_id')
+    return record.get('media_type') == 'audio' or (
+        isinstance(stream_id, str) and stream_id.startswith('audio:')
+    )
+
+
+def audio_stream_parts(stream_id: str) -> tuple[str, str]:
+    prefix, separator, encoded = stream_id.partition(':')
+    if prefix != 'audio' or not separator:
+        raise ValueError(f'invalid audio stream ID: {stream_id}')
+    source, separator, remainder = encoded.partition(':')
+    if not separator:
+        return 'legacy', unquote(source)
+    track, _, capture = remainder.partition(':')
+    if (
+        not source
+        or not track
+        or any(quote(unquote(p), safe='') != p for p in (source, track, capture))
+    ):
+        raise ValueError(f'invalid audio stream ID: {stream_id}')
+    return unquote(source), unquote(track)
+
+
+def journal_revision(journal: Path) -> tuple[int, int, int, int, int]:
+    info = journal.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f'not a regular journal: {journal}')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def check_offline(journal: Path, revision: tuple[int, int, int, int, int]) -> None:
+    pending = files_being_written(journal.parent)
+    if pending:
+        with journal.open() as file:
+            first = json.loads(file.readline())
+        if pending != [journal] or first.get('type') != 'import':
+            raise ValueError(f'unfinished recording in {journal}')
+    if journal_revision(journal) != revision:
+        raise ValueError(f'journal changed during repair: {journal}')

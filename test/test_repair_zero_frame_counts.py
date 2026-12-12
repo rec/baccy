@@ -3,6 +3,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from scripts import repair_zero_frame_counts
+
 SCRIPT = Path(__file__).parents[1] / 'scripts' / 'repair_zero_frame_counts.py'
 
 
@@ -17,6 +21,7 @@ def test_repair_zero_frame_counts_updates_flac_session_records(tmp_path: Path) -
         '{"type":"file_finished","media_type":"audio",'
         '"stream_id":"audio:device:track","path":"audio/recording.flac",'
         '"frame_count":0}\n'
+        '{"type":"footer"}\n'
     )
 
     result = subprocess.run(
@@ -37,3 +42,22 @@ def _write_flac(path: Path, frames: int) -> None:
     properties = (48_000 << 44) | (1 << 41) | (15 << 36) | frames
     stream_info = b'\0' * 10 + properties.to_bytes(8, 'big') + b'\0' * 16
     path.write_bytes(b'fLaC' + b'\x80\0\0\x22' + stream_info)
+
+
+def test_repair_keeps_concurrently_appended_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal = tmp_path / 'session-record.jsonl'
+    journal.write_text(
+        '{"type":"file_finished","stream_id":"audio:d:t","path":"a.flac","frame_count":0}\n'
+    )
+    _write_flac(tmp_path / 'a.flac', 48000)
+
+    def read_audio(path: Path) -> int:
+        with journal.open('a') as output:
+            output.write('{"type":"footer"}\n')
+        return 48000
+
+    monkeypatch.setattr(repair_zero_frame_counts, '_frame_count', read_audio)
+    assert repair_zero_frame_counts.main([str(tmp_path)]) == 1
+    assert journal.read_text().endswith('{"type":"footer"}\n')

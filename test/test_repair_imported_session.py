@@ -154,3 +154,18 @@ def _run(session: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
     )
+
+
+def test_compact_audio_prevents_repair_from_reverting_to_old_evidence(
+    tmp_path: Path,
+) -> None:
+    session = _session(tmp_path)
+    journal = session / 'session-record.jsonl'
+    journal.write_text(
+        '{"type":"file_started","stream_id":"audio:d:t","path":"new.flac"}\n'
+    )
+    assert 'old-layout' not in _run(session).stdout
+    journal.write_text('{"type":"import"}\n{"type":')
+    result = _run(session, '--apply')
+    assert result.returncode != 0
+    assert journal.read_text().endswith('{"type":')

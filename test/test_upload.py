@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from baccy.match import MatchExpression
 from baccy.models import PathSource, ResolvedSource, Settings
+from baccy.recs import audio_stream_parts
 from baccy.upload import publish_sessions
 
 
@@ -167,7 +168,7 @@ def test_upload_rules_prefer_named_main_track_and_skip_unchanged(
         ' /srv/recs/project-name/2026-09-20/12-00-00/audio/1.flac'
     )
     warning = (
-        'warning: ignoring zero frame count in completed audio record: '
+        'warning: zero frame count in completed audio record: '
         f'{session / "audio/1.flac"}\n'
     )
     assert capsys.readouterr().err == warning * 2
@@ -365,3 +366,14 @@ def test_config_rejects_legacy_upload_policy(tmp_path: Path) -> None:
                 'uploads': [{'ssh_url': 'host:/srv/recs'}],
             }
         )
+
+
+def test_recorder_stream_ids_preserve_legacy_names_and_canonical_escaping() -> None:
+    assert audio_stream_parts('audio:old%20track') == ('legacy', 'old track')
+    assert audio_stream_parts('audio:my%20device:L%2FR:take%3A1') == (
+        'my device',
+        'L/R',
+    )
+    for bad in ('audio:my device:left', 'audio:device:L%2fR', 'audio:d:t:extra:field'):
+        with pytest.raises(ValueError):
+            audio_stream_parts(bad)

@@ -8,6 +8,8 @@ from typing import Annotated
 import tyro
 from pydantic import BaseModel
 
+from baccy.recs import check_offline, is_audio_record, journal_revision
+
 
 class RepairCommand(BaseModel, frozen=True):
     """Repair imported recs metadata after reviewing the default report."""
@@ -45,6 +47,7 @@ def main(arguments: list[str] | None = None) -> int:
     command = tyro.cli(RepairCommand, args=arguments)
     session = command.session.resolve()
     journal = session / 'session-record.jsonl'
+    revision = journal_revision(journal)
     journal_records = _read_records(journal)
     evidence = session / 'evidence' / 'session-record-v3.jsonl'
     records = (
@@ -68,7 +71,8 @@ def main(arguments: list[str] | None = None) -> int:
     if any(record.status == 'deferred' for record in report):
         print('refusing to apply unresolved repair', file=sys.stderr)
         return 1
-    _replace_journal(journal, repaired)
+    check_offline(journal, revision)
+    _replace_journal(journal, repaired, revision)
     return 0
 
 
@@ -77,7 +81,7 @@ def _read_records(journal: Path) -> list[dict[str, object]]:
     with journal.open() as source:
         for line in source:
             if not line.endswith('\n'):
-                break
+                raise ValueError(f'incomplete journal record: {journal}')
             record = json.loads(line)
             if not isinstance(record, dict):
                 raise ValueError(f'invalid recs record in {journal}')
@@ -86,7 +90,7 @@ def _read_records(journal: Path) -> list[dict[str, object]]:
 
 
 def _has_audio_records(records: list[dict[str, object]]) -> bool:
-    return any(record.get('media_type') == 'audio' for record in records)
+    return any(is_audio_record(r) for r in records)
 
 
 def _repair_records(
@@ -109,7 +113,7 @@ def _repair_records(
         stream_id, path = _validate_lifecycle_path(session, record)
         identity = stream_id, path
         if record_type == 'file_started':
-            if record.get('media_type') == 'audio':
+            if is_audio_record(record):
                 starts[identity] = len(repaired)
             repaired.append(record)
             continue
@@ -276,7 +280,11 @@ def _audio_details(audio: Path) -> tuple[str, str, list[int], str]:
     return source, track, channels, timestamp
 
 
-def _replace_journal(journal: Path, records: list[dict[str, object]]) -> None:
+def _replace_journal(
+    journal: Path,
+    records: list[dict[str, object]],
+    revision: tuple[int, int, int, int, int],
+) -> None:
     backup = journal.with_name('session-record.import-stub.jsonl')
     if backup.exists():
         raise FileExistsError(f'refusing to overwrite journal backup: {backup}')
@@ -287,6 +295,7 @@ def _replace_journal(journal: Path, records: list[dict[str, object]]) -> None:
         )
     replacement.write_text(''.join(json.dumps(record) + '\n' for record in records))
     shutil.copy2(journal, backup)
+    check_offline(journal, revision)
     replacement.replace(journal)
 
 

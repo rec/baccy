@@ -8,6 +8,8 @@ from typing import Annotated
 import tyro
 from pydantic import BaseModel
 
+from baccy.recs import check_offline, is_audio_record, journal_revision
+
 
 class RepairZeroFrameCountsCommand(BaseModel, frozen=True):
     """Replace zero audio frame counts in completed recs sessions."""
@@ -33,13 +35,13 @@ def main(arguments: list[str] | None = None) -> int:
 
 
 def _repair_journal(journal: Path) -> int:
+    revision = journal_revision(journal)
     lines = journal.read_text().splitlines(keepends=True)
     repaired = 0
     replacement: list[str] = []
     for line in lines:
         if not line.endswith('\n'):
-            replacement.append(line)
-            continue
+            raise ValueError('incomplete journal record')
         record = json.loads(line)
         if not isinstance(record, dict):
             raise ValueError('invalid recs record')
@@ -48,24 +50,21 @@ def _repair_journal(journal: Path) -> int:
             frames = _frame_count(path)
             if frames > 0:
                 record['frame_count'] = frames
+                if 'quantity_count' in record:
+                    record['quantity_count'] = frames
                 line = json.dumps(record) + '\n'
                 repaired += 1
         replacement.append(line)
     if repaired:
-        _replace(journal, ''.join(replacement))
+        _replace(journal, ''.join(replacement), revision)
     return repaired
 
 
 def _is_zero_frame_audio_finish(record: dict[str, object]) -> bool:
-    stream_id = record.get('stream_id')
     return (
         record.get('type') == 'file_finished'
         and record.get('frame_count') == 0
-        and (
-            record.get('media_type') == 'audio'
-            or isinstance(stream_id, str)
-            and stream_id.startswith('audio:')
-        )
+        and is_audio_record(record)
     )
 
 
@@ -115,13 +114,19 @@ def _flac_frame_count(audio: Path) -> int:
                 raise ValueError('FLAC file has no STREAMINFO block')
 
 
-def _replace(journal: Path, content: str) -> None:
+def _replace(
+    journal: Path, content: str, revision: tuple[int, int, int, int, int]
+) -> None:
     with tempfile.NamedTemporaryFile(
         dir=journal.parent, mode='w', delete=False
     ) as file:
         file.write(content)
         replacement = Path(file.name)
-    replacement.replace(journal)
+    try:
+        check_offline(journal, revision)
+        replacement.replace(journal)
+    finally:
+        replacement.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

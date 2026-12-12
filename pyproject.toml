@@ -38,7 +38,7 @@ Repository = "https://github.com/rec/baccy"
 baccy = "baccy.__main__:main"
 
 [tool.uv.sources]
-reccy = { path = "../reccy", editable = true }
+reccy = { path = "../reccy" }
 
 [dependency-groups]
 dev = [

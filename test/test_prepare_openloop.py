@@ -63,7 +63,7 @@ def test_prepared_journal_is_accepted_by_existing_import_and_upload_planning(
     (offline / 'audio').symlink_to(destination, target_is_directory=True)
     plans = planned_source_uploads(settings.model_copy(update={'backup_root': offline}))
     assert len(plans) == 2
-    assert [p.segment.frame_count for p in plans] == [480_000, 480_000]
+    assert [p.segment.stored_frames for p in plans] == [480_000, 480_000]
     assert all(p.segment.sample_rate == 48_000 for p in plans)
     assert all(
         (collection / p).exists()
@@ -103,7 +103,7 @@ def test_short_discs_are_skipped_and_deferred_or_unconverted_files_are_not_copie
         prepare_sessions(collection, tmp_path / 'prepared', decisions)
 
 
-def test_copy_failure_retains_staging_but_never_publishes_a_session(
+def test_copy_failure_removes_private_staging_without_publishing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     collection, decisions = _collection(tmp_path, [1])
@@ -120,7 +120,7 @@ def test_copy_failure_retains_staging_but_never_publishes_a_session(
         write_sessions(sessions)
 
     assert not sessions[0].destination.exists()
-    assert list(sessions[0].destination.parent.glob('.openLoop-preparing-*'))
+    assert not list(sessions[0].destination.parent.glob('.openLoop-preparing-*'))
     assert not list((tmp_path / 'prepared').rglob('session-record.jsonl'))
 
 

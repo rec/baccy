@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 from pathlib import Path, PurePosixPath
-from urllib.parse import unquote
 
 from jinja2 import Template
 from pydantic import BaseModel
@@ -14,7 +13,7 @@ from reccy.paths import legal_url_path
 from . import models
 from .copy import sha256
 from .match import MatchExpression
-from .recs import open_session_file
+from .recs import audio_stream_parts, is_audio_record, open_session_file
 from .s3 import s3_endpoint_url
 
 _LOGGER = logging.getLogger(__name__)
@@ -28,14 +27,14 @@ class Segment(BaseModel, frozen=True):
     timestamp: str
     source: str
     channels: list[int]
-    frame_count: int
+    stored_frames: int
     sample_rate: int
     track: str
     format: str
 
     @property
     def duration(self) -> float:
-        return self.frame_count / self.sample_rate
+        return self.stored_frames / self.sample_rate
 
 
 class ArtifactPlan(BaseModel, frozen=True):
@@ -104,7 +103,7 @@ def _completed_segments(journal: Path, warn_zero_frames: bool = True) -> list[Se
             if record_type == 'clock_observation':
                 _record_clock_rates(value, clock_rates)
                 continue
-            if not _is_audio_record(value):
+            if not is_audio_record(value):
                 continue
             stream_id = value.get('stream_id')
             path = value.get('path')
@@ -163,13 +162,6 @@ def _record_clock_rates(record: dict[str, object], rates: dict[str, int]) -> Non
                 rates[name] = numerator
 
 
-def _is_audio_record(record: dict[str, object]) -> bool:
-    stream_id = record.get('stream_id')
-    return record.get('media_type') == 'audio' or (
-        isinstance(stream_id, str) and stream_id.startswith('audio:')
-    )
-
-
 def _segment(
     start: dict[str, object],
     finish: dict[str, object],
@@ -182,7 +174,10 @@ def _segment(
     timestamp = start.get('timestamp')
     source = start.get('source')
     channels = start.get('source_channels')
-    frames = finish.get('frame_count')
+    # Modern frame_count is a timeline position. Legacy repairs stored file length.
+    frames = finish.get('quantity_count')
+    if frames is None:
+        frames = finish.get('frame_count')
     sample_rate = finish.get('sample_rate', start.get('sample_rate'))
     track = start.get('track_name')
     format_name = start.get('format', finish.get('format'))
@@ -193,7 +188,7 @@ def _segment(
         and isinstance(stream_id, str)
         and stream_id.startswith('audio:')
     ):
-        source, track = _audio_stream_parts(stream_id, journal)
+        source, track = audio_stream_parts(stream_id)
     if not isinstance(sample_rate, int) and isinstance(clock_id, str):
         details = source_details.get(clock_id)
         if details is not None:
@@ -221,7 +216,7 @@ def _segment(
     if not channels:
         return None
     if frames == 0 and warn_zero_frames:
-        message = 'warning: ignoring zero frame count in completed audio record'
+        message = 'warning: zero frame count in completed audio record'
         if os.environ.get('BACCY_DAEMON') == '1':
             _LOGGER.warning('%s: %s', message, journal.parent / path)
         else:
@@ -231,20 +226,11 @@ def _segment(
         timestamp=timestamp,
         source=source,
         channels=sorted(channels),
-        frame_count=frames,
+        stored_frames=frames,
         sample_rate=sample_rate,
         track=track if isinstance(track, str) else '',
         format=format_name.lower(),
     )
-
-
-def _audio_stream_parts(stream_id: str, journal: Path) -> tuple[str, str]:
-    _, _, values = stream_id.partition(':')
-    source, separator, track_and_capture = values.partition(':')
-    track, _, _ = track_and_capture.partition(':')
-    if not separator or not source or not track:
-        raise ValueError(f'invalid audio stream ID in {journal}: {stream_id}')
-    return unquote(source), unquote(track)
 
 
 def _main_channels(
@@ -293,7 +279,7 @@ def _artifact_plans(
         values = {
             'duration': (
                 session_duration
-                if named_main and segment.frame_count == 0
+                if named_main and segment.stored_frames == 0
                 else segment.duration
             ),
             'main': is_main,
@@ -367,15 +353,16 @@ def _expression_uses_main(expression: MatchExpression) -> bool:
     )
 
 
+def mp3_target(project: str, path: Path) -> PurePosixPath:
+    filename = Path(path.name.rsplit(' + ', maxsplit=1)[-1]).with_suffix('.mp3')
+    return _legal_target(PurePosixPath(project) / filename)
+
+
 def _render_target(
     rule: models.UploadRule, session: Path, segment: Segment
 ) -> PurePosixPath:
     if rule.encoding.format == 'mp3':
-        filename = Path(segment.path.name.rsplit(' + ', maxsplit=1)[-1]).with_suffix(
-            '.mp3'
-        )
-        target = PurePosixPath(session.parts[0]) / PurePosixPath(filename.as_posix())
-        return _legal_target(target)
+        return mp3_target(session.parts[0], segment.path)
     suffix = (
         segment.path.suffix
         if rule.encoding.format == 'source'
