@@ -3,8 +3,11 @@ revision = 3
 requires-python = ">=3.13"
 
 [options]
-exclude-newer = "2026-12-05T12:36:26.462259Z"
+exclude-newer = "2026-12-05T17:24:25.74416Z"
 exclude-newer-span = "P1W"
+
+[manifest]
+overrides = [{ name = "reccy", directory = "../reccy" }]
 
 [[package]]
 name = "annotated-types"
@@ -27,6 +30,7 @@ dependencies = [
     { name = "simpleeval" },
     { name = "tomlkit" },
     { name = "tyro" },
+    { name = "ufor" },
 ]
 
 [package.dev-dependencies]
@@ -47,6 +51,7 @@ requires-dist = [
     { name = "simpleeval", specifier = ">=1.0.6" },
     { name = "tomlkit", specifier = ">=0.15.1" },
     { name = "tyro", specifier = ">=1.0.16" },
+    { name = "ufor", git = "ssh://git@github.com/rec/ufor.git?rev=4e8b262919d9332b90e877245c2304c6869bf883" },
 ]
 
 [package.metadata.requires-dev]
@@ -606,6 +611,16 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/3c/83/4008dff806dc894fc0422017316982d3f14709046bcb0dfa720cb64501aa/tyro-1.0.16.tar.gz", hash = "sha256:edf23c9c3eecba5a2b5af152df8f34a723b689a001ff5b7311f93eff1893a636", size = 603382, upload-time = "2026-08-23T01:19:26.643Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/23/d9/ea12ca0392c9eaeff7421efcc665f350dbc2ef30a113ee13c7afea21cf37/tyro-1.0.16-py3-none-any.whl", hash = "sha256:2f9087196113699647190459a12b6b4f2784dd0703c50ab1f7bf0f85a3a794ea", size = 216925, upload-time = "2026-08-23T01:19:25.168Z" },
+]
+
+[[package]]
+name = "ufor"
+version = "0.3.0"
+source = { git = "ssh://git@github.com/rec/ufor.git?rev=4e8b262919d9332b90e877245c2304c6869bf883#4e8b262919d9332b90e877245c2304c6869bf883" }
+dependencies = [
+    { name = "pydantic" },
+    { name = "reccy" },
+    { name = "tomlkit" },
 ]
 
 [[package]]
