@@ -2,8 +2,60 @@ from pathlib import Path
 
 import pytest
 
+from baccy.catalog import Catalog
 from baccy.importer import import_recs
 from baccy.models import Settings
+
+
+@pytest.mark.parametrize('change', ['late', 'rewrite', 'replace'])
+def test_move_preserves_changes_after_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    session = tmp_path / 'input' / 'session'
+    session.mkdir(parents=True)
+    (session / 'session-record.jsonl').write_text(
+        '{"type":"header","project_name":"concert"}\n{"type":"footer"}\n'
+    )
+    (session / 'audio').write_bytes(b'old')
+    settings = Settings(backup_root=tmp_path / 'backup')
+    append = Catalog.append
+
+    def update(catalog: Catalog, event: dict[str, object]) -> None:
+        append(catalog, event)
+        if change == 'replace':
+            session.rename(tmp_path / 'previous')
+            session.mkdir()
+        (session / change if change == 'late' else session / 'audio').write_bytes(
+            b'new'
+        )
+
+    monkeypatch.setattr(Catalog, 'append', update)
+    with pytest.raises(OSError, match='differs|replaced'):
+        import_recs([session.parent], settings, False, None)
+    assert (session / ('late' if change == 'late' else 'audio')).read_bytes() == b'new'
+    assert (settings.backup_root / 'audio/concert/session/audio').read_bytes() == b'old'
+
+
+@pytest.mark.parametrize('copy', [True, False])
+def test_import_rejects_directory_cycles(tmp_path: Path, copy: bool) -> None:
+    session = tmp_path / 'input' / 'session'
+    session.mkdir(parents=True)
+    (session / 'session-record.jsonl').write_text('{"type":"header"}\n')
+    (session / 'loop').symlink_to(session)
+    with pytest.raises(ValueError, match='unsupported session entry'):
+        import_recs(
+            [session.parent], Settings(backup_root=tmp_path / 'backup'), copy, 'concert'
+        )
+
+
+def test_unfinished_session_requires_copy(tmp_path: Path) -> None:
+    session = tmp_path / 'input' / 'session'
+    session.mkdir(parents=True)
+    (session / 'session-record.jsonl').write_text('{"type":"header"}\n')
+    settings = Settings(backup_root=tmp_path / 'backup')
+    assert import_recs([session.parent], settings, False, 'concert').failed == 1
+    assert import_recs([session.parent], settings, True, 'concert').copied == 1
+    assert session.exists()
 
 
 @pytest.mark.parametrize('dry_run', [False, True])
@@ -28,7 +80,7 @@ def test_failed_import_does_not_publish_partial_session_or_remove_source(
     session.mkdir(parents=True)
     (session / 'session-record.jsonl').write_text(
         '{"type":"header","project_name":"project",'
-        '"started_at":"2026-09-29T12:00:00Z"}\n'
+        '"started_at":"2026-09-29T12:00:00Z"}\n{"type":"footer"}\n'
     )
     (session / 'audio.flac').write_bytes(b'audio')
     settings = Settings(backup_root=tmp_path / 'backup')
@@ -57,7 +109,7 @@ def test_import_rejects_incomplete_staged_copy(
     session.mkdir(parents=True)
     (session / 'session-record.jsonl').write_text(
         '{"type":"header","project_name":"project",'
-        '"started_at":"2026-09-29T12:00:00Z"}\n'
+        '"started_at":"2026-09-29T12:00:00Z"}\n{"type":"footer"}\n'
     )
     (session / 'audio.flac').write_bytes(b'audio')
     settings = Settings(backup_root=tmp_path / 'backup')

@@ -24,6 +24,7 @@ def test_axto_config_dry_run_imports_recs_results_layout(
             '--config',
             str(config),
             'import',
+            '--copy',
             str(results),
         ]
     )

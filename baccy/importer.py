@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import stat
 import tempfile
@@ -6,12 +7,14 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime
+from hashlib import file_digest
 from pathlib import Path
 
 from .backup import BackupLock
 from .catalog import Catalog
 from .copy import ensure_destination_parent, sha256
 from .models import BackupSummary, FileResult, Settings
+from .recs import files_being_written, open_session_file
 
 _RECOVERY_REPORT = 'recs-recovery-report.toml'
 _PROGRESS_INTERVAL_SECONDS = 2
@@ -103,10 +106,16 @@ def _import_sessions(
                 on_progress, session, relative, index, len(sessions)
             )
             detail = None
+            if backup_root.resolve().is_relative_to(session.resolve()):
+                raise ValueError('backup root inside import session')
+            if not destination.resolve().is_relative_to(backup_root.resolve()):
+                raise ValueError(f'import destination escapes archive: {destination}')
             if existing.is_symlink() or existing.exists():
                 status, detail = _compare_session(
                     session, existing, report, archived=existing == destination
                 )
+            elif not copy_directories and files_being_written(session):
+                status, detail = 'failed', 'unfinished session, use --copy'
             elif catalog is None:
                 report('checking', None)
                 status = 'would_copy'
@@ -159,8 +168,16 @@ def _stage_session(
 ) -> tuple[str, str | None]:
     def copy_file(source: str, destination: str) -> str:
         report('copying', Path(source))
-        return shutil.copy2(source, destination)
+        with (
+            open_session_file(session, Path(source)) as input_file,
+            open(destination, 'xb') as output_file,
+        ):
+            shutil.copyfileobj(input_file, output_file)
+            info = os.fstat(input_file.fileno())
+        os.utime(destination, ns=(info.st_atime_ns, info.st_mtime_ns))
+        return destination
 
+    original = session.lstat()
     report('copying', None)
     ensure_destination_parent(backup_root, backup_root)
     with tempfile.TemporaryDirectory(
@@ -168,9 +185,7 @@ def _stage_session(
     ) as temporary_directory:
         staged = Path(temporary_directory) / session.name
         with catalog.staging():
-            shutil.copytree(
-                session, staged, symlinks=not copy_directories, copy_function=copy_file
-            )
+            shutil.copytree(session, staged, symlinks=True, copy_function=copy_file)
             _verify_session(session, staged)
         if destination.is_symlink() or destination.exists():
             return _compare_session(session, destination, report, archived=True)
@@ -185,7 +200,26 @@ def _stage_session(
         }
     )
     if not copy_directories:
-        shutil.rmtree(session)
+        # Claim only this directory. Never recursively delete the public source path.
+        holder = Path(tempfile.mkdtemp(prefix='.baccy-move-', dir=session.parent))
+        claimed = holder / session.name
+        try:
+            session.rename(claimed)
+            if not os.path.samestat(original, claimed.lstat()):
+                raise OSError(f'import source replaced: {session}')
+            entries = _verify_session(claimed, destination)
+            for path in reversed(entries):
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+            claimed.rmdir()
+        finally:
+            if claimed.exists() or claimed.is_symlink():
+                if session.exists() or session.is_symlink():
+                    raise OSError(f'import source retained at {claimed}')
+                claimed.rename(session)
+            holder.rmdir()
     return 'copied', None
 
 
@@ -246,7 +280,7 @@ def _same_session(
 
 
 def _sessions(directory: Path) -> list[Path]:
-    if not directory.is_dir():
+    if directory.is_symlink() or not directory.is_dir():
         raise ValueError(f'import path is not a directory: {directory}')
     sessions: list[Path] = []
     pending = [directory]
@@ -254,6 +288,7 @@ def _sessions(directory: Path) -> list[Path]:
         current = pending.pop()
         journal = current / 'session-record.jsonl'
         if journal.is_file():
+            _tree(current)
             _project_name(current)
             sessions.append(current)
             continue
@@ -267,21 +302,44 @@ def _sessions(directory: Path) -> list[Path]:
     return sorted(sessions)
 
 
-def _verify_session(source: Path, staged: Path) -> None:
-    for path in source.rglob('*'):
-        copied = staged / path.relative_to(source)
-        if path.is_file() and (
-            not copied.is_file() or copied.stat().st_size != path.stat().st_size
-        ):
-            raise OSError(f'import copy differs from source: {path}')
-        if path.is_dir() and not copied.is_dir():
-            raise OSError(f'import copy is missing a directory: {path}')
+def _tree(root: Path) -> dict[Path, int]:
+    entries: dict[Path, int] = {}
+    pending = [root]
+    while pending:
+        for path in pending.pop().iterdir():
+            kind = stat.S_IFMT(path.lstat().st_mode)
+            if kind == stat.S_IFDIR:
+                pending.append(path)
+            elif kind != stat.S_IFREG:
+                raise ValueError(f'unsupported session entry: {path}')
+            entries[path.relative_to(root)] = kind
+    return entries
+
+
+def _verify_session(source: Path, staged: Path) -> list[Path]:
+    entries = _tree(source)
+    if entries != _tree(staged):
+        raise OSError(f'import copy differs from source: {source}')
+    for relative, kind in entries.items():
+        if kind == stat.S_IFREG:
+            with (
+                open_session_file(source, source / relative) as first,
+                open_session_file(staged, staged / relative) as second,
+            ):
+                if (
+                    file_digest(first, 'sha256').digest()
+                    != file_digest(second, 'sha256').digest()
+                ):
+                    raise OSError(
+                        f'import copy differs from source: {source / relative}'
+                    )
+    return [source / p for p in entries]
 
 
 def _project_name(session: Path) -> str | None:
     journal = session / 'session-record.jsonl'
     try:
-        with journal.open() as file:
+        with open_session_file(session, journal) as file:
             header = json.loads(file.readline())
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError(f'invalid recs session journal: {journal}') from error
@@ -317,7 +375,7 @@ def _session_relative(directory: Path, session: Path, project: str) -> Path:
             return Path(*relative.parts[1:])
         return relative
     try:
-        with (session / 'session-record.jsonl').open() as file:
+        with open_session_file(session, session / 'session-record.jsonl') as file:
             header = json.loads(file.readline())
         started_at = header['started_at']
         timestamp = datetime.fromisoformat(started_at.replace('Z', '+00:00'))

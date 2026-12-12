@@ -1,5 +1,4 @@
 from pathlib import Path
-from shutil import copy2
 
 import pytest
 from pytest import CaptureFixture, MonkeyPatch
@@ -14,30 +13,20 @@ def test_import_command_moves_project_sessions_from_their_header(
     session = source / '2026' / '09' / '24' / '20-00-00'
     session.mkdir(parents=True)
     (session / 'session-record.jsonl').write_text(
-        '{"type":"header","project_name":"concert"}\n'
+        '{"type":"header","project_name":"concert"}\n{"type":"footer"}\n'
     )
     backup = tmp_path / 'backup'
     config = tmp_path / 'baccy.toml'
     config.write_text(f'backup_root = "{backup}"\n')
     relative = 'audio/concert/2026/09/24/20-00-00'
 
-    def copy_file(source_path: str, destination_path: str) -> str:
-        progress = capsys.readouterr()
-        assert progress.out == ''
-        assert progress.err.splitlines() == [
-            f'import waiting for archive lock at {backup}',
-            f'import scanning {source} for sessions',
-            f'import [1/1] copying {relative}',
-            f'import [1/1] copying {relative} (session-record.jsonl)',
-        ]
-        return copy2(source_path, destination_path)
-
-    monkeypatch.setattr('shutil.copy2', copy_file)
     monkeypatch.setattr('baccy.importer._PROGRESS_INTERVAL_SECONDS', 0)
     assert main(['--config', str(config), 'import', str(source)]) == 0
 
     destination = backup / relative
-    assert capsys.readouterr().out == f'copied: {relative}\n'
+    captured = capsys.readouterr()
+    assert captured.out == f'copied: {relative}\n'
+    assert f'copying {relative} (session-record.jsonl)' in captured.err
     assert (destination / 'session-record.jsonl').exists()
     assert not session.exists()
 
@@ -49,7 +38,7 @@ def test_import_command_does_not_publish_sessions(
     session = source / '2026' / '09' / '24' / '20-00-00'
     session.mkdir(parents=True)
     (session / 'session-record.jsonl').write_text(
-        '{"type":"header","project_name":"concert"}\n'
+        '{"type":"header","project_name":"concert"}\n{"type":"footer"}\n'
     )
     config = tmp_path / 'baccy.toml'
     config.write_text(
@@ -77,7 +66,7 @@ def test_import_command_copies_direct_session_with_project_override(
     session = tmp_path / '20-00-00'
     session.mkdir()
     (session / 'session-record.jsonl').write_text(
-        '{"type":"header","started_at":"2026-09-24T20:00:00Z"}\n'
+        '{"type":"header","started_at":"2026-09-24T20:00:00Z"}\n{"type":"footer"}\n'
     )
     backup = tmp_path / 'backup'
     config = tmp_path / 'baccy.toml'
@@ -118,7 +107,7 @@ def test_global_dry_run_previews_import_without_writing(
     session = source / '2026' / '09' / '24' / '20-00-00'
     session.mkdir(parents=True)
     (session / 'session-record.jsonl').write_text(
-        '{"type":"header","project_name":"concert"}\n'
+        '{"type":"header","project_name":"concert"}\n{"type":"footer"}\n'
     )
     backup = tmp_path / 'backup'
     config = tmp_path / 'baccy.toml'
@@ -147,12 +136,16 @@ def test_import_reports_existing_sessions_and_continues(
     for relative in (identical, conflicting, missing):
         session = source / relative
         session.mkdir(parents=True)
-        (session / 'session-record.jsonl').write_text('{"type":"header"}\n')
+        (session / 'session-record.jsonl').write_text(
+            '{"type":"header"}\n{"type":"footer"}\n'
+        )
         (session / '.note').write_text('original')
     for relative, content in ((identical, 'original'), (conflicting, 'modified')):
         session = backup / 'audio' / relative
         session.mkdir(parents=True)
-        (session / 'session-record.jsonl').write_text('{"type":"header"}\n')
+        (session / 'session-record.jsonl').write_text(
+            '{"type":"header"}\n{"type":"footer"}\n'
+        )
         (session / '.note').write_text(content)
     for relative in (identical, conflicting):
         (backup / 'audio' / relative / metadata).write_bytes(b'archive metadata')

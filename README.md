@@ -198,6 +198,8 @@ uv run baccy --config /path/to/baccy.toml import /Volumes/Recordings/2026/09/24/
 uv run baccy --config /path/to/baccy.toml import /Volumes/Recordings/concert --copy
 ```
 
+Moves require a journal footer and no open tracks. Use `--copy` for unfinished sessions. Remove symbolic links before importing.
+
 By default `import` moves each session into its canonical location under the
 backup root. `--copy` leaves the original directory unchanged. It uses a
 session header's `project_name` first; `--project NAME` overrides it. For a

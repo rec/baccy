@@ -128,7 +128,7 @@ def test_import_can_commit_during_encoding_and_upload(
         journal.parent.mkdir(parents=True)
         journal.write_text(
             '{"type":"header","project_name":"project",'
-            '"started_at":"2026-09-24T20:00:00Z"}\n'
+            '"started_at":"2026-09-24T20:00:00Z"}\n{"type":"footer"}\n'
         )
 
     def commit_import(name: str) -> None:
