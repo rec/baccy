@@ -1,6 +1,7 @@
 import subprocess
 
 from botocore.exceptions import BotoCoreError, ClientError
+from reccy.checks import Outcome, Report, Result
 
 from . import models
 from .s3 import s3_client
@@ -8,10 +9,19 @@ from .ssh import SSH_OPTIONS
 
 
 def test_destinations(settings: models.Settings) -> list[str]:
-    failures: list[str] = []
+    report = destination_report(settings)
+    return [r.detail for r in report.failures] if report else []
+
+
+def destination_report(settings: models.Settings) -> Report | None:
+    """Check configured endpoints once each. No uploads means no probes."""
+    results: list[Result] = []
     destinations = {rule.destination for rule in settings.uploads}
     destinations.update(page.destination for page in settings.landing_pages)
-    for value in destinations:
+    if not destinations:
+        return None
+    required = sorted(destinations)
+    for value in required:
         try:
             _test_destination(models.parse_destination(value))
         except (
@@ -20,8 +30,23 @@ def test_destinations(settings: models.Settings) -> list[str]:
             OSError,
             subprocess.TimeoutExpired,
         ) as error:
-            failures.append(f'{value}: {error}')
-    return failures
+            outcome = (
+                Outcome.unknown
+                if isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+                else Outcome.failed
+            )
+            results.append(
+                Result(key=value, outcome=outcome, detail=f'{value}: {error}')
+            )
+        else:
+            results.append(
+                Result(
+                    key=value,
+                    outcome=Outcome.passed,
+                    detail='Destination probe succeeded',
+                )
+            )
+    return Report(results=results, required=required)
 
 
 def _test_destination(destination: models.Destination) -> None:
