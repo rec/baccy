@@ -8,6 +8,7 @@ baccy keeps the files in `~/baccy`. You can also publish recordings to SSH or S3
 - [Import sessions copied from a card](import.md)
 - [Publish recordings and check uploads](publish.md)
 - [Restore files from a backup](restore.md)
+- [Archive a performance for offline use](archive.md)
 
 From the checkout with the virtual environment active, preview a backup with
 the [sample configuration](sample-config.toml).

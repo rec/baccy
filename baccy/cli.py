@@ -102,6 +102,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(arguments: list[str]) -> int:
+    if arguments[:1] == ['archive']:
+        from .archive import archive_command
+
+        return archive_command(arguments[1:])
     if not arguments or arguments[0] in {'-h', '--help'}:
         print(_usage())
         return 0
@@ -487,4 +491,5 @@ def _usage() -> str:
     return (
         'Usage: baccy [--config PATH|--daemon] [--dry-run|-d] [--verbose|-v] '
         '{backup,watch,import,sync,test,list,rename,install,service} ...'
+        '\n       baccy archive {create,inspect,verify,restore} ...'
     )
