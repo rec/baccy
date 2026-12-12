@@ -85,6 +85,7 @@ def run_backup(
             unavailable,
             network_sources,
             discovery,
+            network_only=network_only,
             dry_run=True,
             on_write=on_write,
         )
@@ -110,6 +111,7 @@ def run_backup(
             unavailable,
             network_sources,
             discovery,
+            network_only=network_only,
             dry_run=False,
             on_write=on_write,
             lock=lock,
@@ -122,6 +124,7 @@ def _run_candidates(
     unavailable: list[models.Source],
     network_sources: list[NetworkRecsSource],
     network: NetworkDiscovery,
+    network_only: bool,
     dry_run: bool,
     on_write: Callable[[models.FileResult], None] | None,
     lock: BackupLock | None = None,
@@ -229,7 +232,9 @@ def _run_candidates(
             catalog.append_deferred(result.source, result.relative_path, result.detail)
     publication = (
         []
-        if network.stopping.is_set() or not settings.uploads
+        if network.stopping.is_set()
+        or not settings.uploads
+        or (network_only and not any(r.status == 'copied' for r in network_results))
         else publish_sessions(
             _upload_sources(settings.backup_root),
             settings,

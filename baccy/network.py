@@ -10,6 +10,8 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from itertools import chain
 from pathlib import Path
 from typing import BinaryIO
 
@@ -213,22 +215,25 @@ def backup_network_source(
     stop: threading.Event | None = None,
 ) -> list[FileResult]:
     try:
-        with RecsMonitor(
-            [
-                'ssh',
-                *_SSH_OPTIONS,
-                '-o',
-                'ServerAliveInterval=5',
-                '-o',
-                'ServerAliveCountMax=2',
-                source.host,
-                'exec recs watch --recording-tracks-count',
-            ],
-            threading.Event() if stop is None else stop,
-            recording_tracks_allowed,
-        ) as monitor:
+        with (
+            RecsMonitor(
+                [
+                    'ssh',
+                    *_SSH_OPTIONS,
+                    '-o',
+                    'ServerAliveInterval=5',
+                    '-o',
+                    'ServerAliveCountMax=2',
+                    source.host,
+                    'exec recs watch --recording-tracks-count',
+                ],
+                threading.Event() if stop is None else stop,
+                recording_tracks_allowed,
+            ) as monitor,
+            ExitStack() as stack,
+        ):
             return _backup_network_source(
-                source, backup_root, catalog, dry_run, monitor.run
+                source, backup_root, catalog, dry_run, monitor.run, stack
             )
     except (BackupPaused, OSError) as error:
         return [FileResult(source=source.name, status='deferred', detail=str(error))]
@@ -240,13 +245,35 @@ def _backup_network_source(
     catalog: Catalog,
     dry_run: bool,
     run: Callable[..., subprocess.CompletedProcess[bytes]],
+    stack: ExitStack,
 ) -> list[FileResult]:
-    files: list[RemoteFile] = []
+    listings: dict[Path, BinaryIO] = {}
+    counts: Counter[Path] = Counter()
+    journals: list[RemoteFile] = []
     results: list[FileResult] = []
     for root in dict.fromkeys([*source.extra_roots, Path('recs')]):
         try:
             with catalog.without_archive_lock():
-                files.extend(_recs_files(run, source.host, root))
+                listing = stack.enter_context(tempfile.TemporaryFile())
+                result = _ssh(
+                    run,
+                    source.host,
+                    f'cd "$HOME" && cd {shlex.quote(root.as_posix())} || exit\n'
+                    + _LIST_RECS_FILES,
+                    stdout=listing,
+                )
+                if result.returncode:
+                    raise OSError(result.stderr.decode(errors='replace').strip())
+                root_counts: Counter[Path] = Counter()
+                root_journals: list[RemoteFile] = []
+                for file in _recs_files(listing, root):
+                    root_counts[file.relative_path] += 1
+                    if file.relative_path.name == 'session-record.jsonl':
+                        root_journals.append(file)
+                counts.update(root_counts)
+                root_counts.clear()
+                journals.extend(root_journals)
+                listings[root] = listing
         except OSError as error:
             detail = f'{root}: {error}'
             if not dry_run:
@@ -261,16 +288,16 @@ def _backup_network_source(
             results.append(
                 FileResult(source=source.name, status='failed', detail=detail)
             )
-    counts = Counter(f.relative_path for f in files)
-    sessions = {
-        f.relative_path.parent
-        for f in files
-        if f.relative_path.name == 'session-record.jsonl'
-    }
+    sessions = {f.relative_path.parent for f in journals}
+    payloads = (
+        f
+        for r, s in listings.items()
+        for f in _recs_files(s, r)
+        if f.relative_path.name != 'session-record.jsonl'
+    )
     active: set[Path] = set()
     uncertain: set[Path] = set()
-    files.sort(key=lambda f: f.relative_path.name != 'session-record.jsonl')
-    for file in files:
+    for file in chain(journals, payloads):
         is_journal = file.relative_path.name == 'session-record.jsonl'
         if is_journal:
             uncertain.add(file.relative_path.parent)
@@ -297,6 +324,7 @@ def _backup_network_source(
                 )
             )
             continue
+        del counts[file.relative_path]
         try:
             result = _backup_remote_file(
                 source,
@@ -379,46 +407,30 @@ def _is_connection_failure(result: subprocess.CompletedProcess[bytes]) -> bool:
     )
 
 
-def _recs_files(
-    run: Callable[..., subprocess.CompletedProcess[bytes]], host: str, root: Path
-) -> list[RemoteFile]:
-    with tempfile.TemporaryFile() as listing:
-        result = _ssh(
-            run,
-            host,
-            f'cd "$HOME" && cd {shlex.quote(root.as_posix())} || exit\n'
-            + _LIST_RECS_FILES,
-            stdout=listing,
+def _recs_files(listing: BinaryIO, root: Path) -> Iterator[RemoteFile]:
+    listing.seek(0)
+    fields = _listing_fields(listing)
+    for path in fields:
+        relative_path = Path(path.decode(errors='surrogateescape'))
+        if (
+            not relative_path.parts
+            or relative_path.is_absolute()
+            or '..' in relative_path.parts
+        ):
+            raise OSError(f'invalid remote path: {relative_path}')
+        try:
+            mtime = int(next(fields))
+            size = int(next(fields))
+        except (StopIteration, ValueError) as error:
+            raise OSError('invalid remote file metadata') from error
+        if size < 0:
+            raise OSError('negative remote file size')
+        yield RemoteFile(
+            relative_path=relative_path,
+            mtime_ns=mtime * 1_000_000_000,
+            size=size,
+            root=root,
         )
-        if result.returncode != 0:
-            raise OSError(result.stderr.decode(errors='replace').strip())
-        listing.seek(0)
-        fields = _listing_fields(listing)
-        files: list[RemoteFile] = []
-        for path in fields:
-            relative_path = Path(path.decode(errors='surrogateescape'))
-            if (
-                not relative_path.parts
-                or relative_path.is_absolute()
-                or '..' in relative_path.parts
-            ):
-                raise OSError(f'invalid remote path: {relative_path}')
-            try:
-                mtime = int(next(fields))
-                size = int(next(fields))
-            except (StopIteration, ValueError) as error:
-                raise OSError('invalid remote file metadata') from error
-            if size < 0:
-                raise OSError('negative remote file size')
-            files.append(
-                RemoteFile(
-                    relative_path=relative_path,
-                    mtime_ns=mtime * 1_000_000_000,
-                    size=size,
-                    root=root,
-                )
-            )
-        return files
 
 
 def _listing_fields(listing: BinaryIO) -> Iterator[bytes]:

@@ -760,3 +760,52 @@ def _source(root: Path) -> ResolvedSource:
     return ResolvedSource(
         source=PathSource(kind='path', name='audio', path=root), root=root
     )
+
+
+def test_planning_reuses_more_than_16384_source_revisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from baccy.upload_plan import Segment, identify, retain_sources
+
+    rule = _settings(tmp_path).uploads[0]
+    from baccy.models import parse_destination
+
+    destination = parse_destination(rule.destination)
+    plans = [
+        ArtifactPlan(
+            project='project',
+            source_name='archive',
+            session=Path('session'),
+            session_root=tmp_path,
+            segment=Segment(
+                path=Path(f'{i}.flac'),
+                timestamp='',
+                source='mic',
+                channels=[1],
+                stored_frames=48000,
+                sample_rate=48000,
+                track='left',
+                format='flac',
+            ),
+            rule=rule,
+            destination=destination,
+            target=Path(f'{i}.flac'),
+        )
+        for i in range(16385)
+    ]
+    reads = 0
+
+    def digest(path: Path, root: Path) -> str:
+        nonlocal reads
+        reads += 1
+        return 'hash'
+
+    revision = [1, 2, 3, 4, 5]
+    monkeypatch.setattr('baccy.upload_plan.sha256', digest)
+    monkeypatch.setattr('baccy.upload_plan.source_revision', lambda plan: revision)
+    for _ in range(2):
+        retain_sources(plans)
+        for plan in plans:
+            identify(plan, revision, None)
+        assert reads == len(plans)
+    retain_sources([])

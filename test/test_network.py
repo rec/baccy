@@ -540,3 +540,27 @@ def test_invalid_listing_reports_host_failure(
         network=monitored_network(run),
     )
     assert result.failed == 1
+
+
+def test_large_network_listing_crosses_read_boundaries(
+    tmp_path: Path, monitored_network: Callable[..., NetworkDiscovery]
+) -> None:
+    total = 16385
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if command[0] == 'arp':
+            return subprocess.CompletedProcess(
+                command, 0, b'? (pi.local) at aa:bb:cc:dd:ee:ff on en0', b''
+            )
+        if 'find . -type f' in command[-1]:
+            output = cast(BinaryIO, kwargs['stdout'])
+            for index in range(total):
+                output.write(f'./project/{index}.flac\x001\x005\x00'.encode())
+        return subprocess.CompletedProcess(command, 0, b'', b'')
+
+    result = run_backup(
+        Settings(backup_root=tmp_path, discover_removable=False),
+        dry_run=True,
+        network=monitored_network(run),
+    )
+    assert result.would_copy == total
