@@ -1,3 +1,5 @@
+"""Run `python -m baccy --config baccy.toml --dry-run backup` to preview a backup."""
+
 from reccy.cli import run_main
 
 from .cli import main

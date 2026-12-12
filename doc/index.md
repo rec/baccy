@@ -1,15 +1,17 @@
 # baccy
 
-Back up camera cards, recs sessions and directories to a Mac. Start with the
-[installation guide](../README.md#first-backup) and [sample configuration](sample-config.toml).
-From the checkout, with the virtual environment active, preview before copying.
+Back up camera cards, recs recordings and folders to your Mac. By default,
+baccy keeps the files in `~/baccy`. You can also publish recordings to SSH or S3.
+
+- [Make your first backup](backup.md)
+- [Run automatic backups on macOS](watch.md)
+- [Import sessions copied from a card](import.md)
+- [Publish recordings and check uploads](publish.md)
+- [Restore files from a backup](restore.md)
+
+From the checkout with the virtual environment active, preview a backup with
+the [sample configuration](sample-config.toml).
 
 ```sh
 baccy --config doc/sample-config.toml --dry-run backup
-baccy --config doc/sample-config.toml backup
 ```
-
-The sample writes to `~/baccy` and has no uploads. Both commands can contact
-recorders over SSH. See [source selection](../README.md#choose-sources),
-[automatic backups](../README.md#watch-and-install-on-macos) and
-[restore and recovery](../README.md#backup-layout-and-recovery).
