@@ -25,8 +25,8 @@ dependencies = [
     "boto3>=1.42.0",
     "jinja2>=3.1.6",
     "pydantic>=2.13.5",
-    "reccy",
-    "ufor",
+    "reccy>=0.2.2",
+    "ufor>=0.3.1",
     "simpleeval>=1.0.6",
     "tomlkit>=0.15.1",
     "tyro>=1.0.16",
@@ -39,10 +39,10 @@ Repository = "https://github.com/rec/baccy"
 baccy = "baccy.__main__:main"
 
 [tool.uv]
-override-dependencies = ["reccy"]
+override-dependencies = ["reccy>=0.2.2"]
 
 [tool.uv.sources]
-ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "4b38c0bb30fe0fcf9ac28ed781204fe3e072e9fa" }
+ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "ca48585346779ab33a3548a8ba04db6f16745a4f" }
 reccy = { path = "../reccy" }
 
 [dependency-groups]
