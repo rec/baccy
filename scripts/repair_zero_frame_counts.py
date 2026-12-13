@@ -19,7 +19,9 @@ class RepairZeroFrameCountsCommand(BaseModel, frozen=True):
 
 
 def main(arguments: list[str] | None = None) -> int:
-    command = tyro.cli(RepairZeroFrameCountsCommand, args=arguments)
+    command = tyro.cli(
+        RepairZeroFrameCountsCommand, prog='repair_zero_frame_counts.py', args=arguments
+    )
     repaired = 0
     failures = 0
     for journal in sorted(command.directory.resolve().glob('**/session-record.jsonl')):

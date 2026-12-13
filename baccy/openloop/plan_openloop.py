@@ -46,7 +46,11 @@ class SessionProposal(BaseModel, frozen=True):
 
 
 def main(arguments: list[str] | None = None) -> int:
-    command = tyro.cli(OpenLoopPlanCommand, args=arguments)
+    command = tyro.cli(
+        OpenLoopPlanCommand,
+        prog='python -m baccy.openloop.plan_openloop',
+        args=arguments,
+    )
     try:
         if command.interactive or not command.sessions:
             review_collection(command.directory, command.interactive, command.decisions)

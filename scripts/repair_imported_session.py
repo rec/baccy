@@ -45,7 +45,7 @@ class RepairRecord(BaseModel, frozen=True):
 
 
 def main(arguments: list[str] | None = None) -> int:
-    command = tyro.cli(RepairCommand, args=arguments)
+    command = tyro.cli(RepairCommand, prog='repair_imported_session.py', args=arguments)
     session = command.session.resolve()
     journal = session / 'session-record.jsonl'
     revision = journal_revision(journal)

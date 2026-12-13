@@ -50,7 +50,11 @@ class PreparedSession(BaseModel, frozen=True):
 
 
 def main(arguments: list[str] | None = None) -> int:
-    command = tyro.cli(PrepareOpenLoopCommand, args=arguments)
+    command = tyro.cli(
+        PrepareOpenLoopCommand,
+        prog='python -m baccy.openloop.prepare_openloop',
+        args=arguments,
+    )
     try:
         sessions = prepare_sessions(
             command.collection, command.destination, command.decisions
