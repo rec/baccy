@@ -55,7 +55,6 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
 testpaths = ["test"]
 
 [tool.ruff]

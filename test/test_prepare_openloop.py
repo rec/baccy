@@ -7,8 +7,8 @@ import pytest
 
 from baccy.importer import import_recs
 from baccy.models import Settings
+from baccy.openloop.prepare_openloop import main, prepare_sessions, write_sessions
 from baccy.upload_plan import planned_source_uploads
-from scripts.prepare_openloop import main, prepare_sessions, write_sessions
 
 
 def test_preview_is_read_only_and_groups_discs_in_numeric_order(

@@ -90,6 +90,7 @@ def test_install_service_release_builds_isolated_wheels(
     monkeypatch.setattr('baccy.application.subprocess.run', run)
     monkeypatch.setattr('baccy.application.time.time_ns', lambda: 123)
 
+    monkeypatch.chdir(Path(__file__).resolve().parents[1])
     executable = _install_service_release(tmp_path)
 
     assert executable == (

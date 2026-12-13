@@ -29,8 +29,10 @@ Only the user runs reviewed scripts against the collection. Preserve originals,
 macOS metadata and provenance. Keep preparation, import and publication separate.
 
 1. Confirm the project name, backup destinations and public recordings. Review
-   `scripts/plan_openloop.py` and `scripts/prepare_openloop.py` with the
-   [saved dates](openLoop-decisions.json). Ask only about unresolved dates.
+   the planner (`python -m baccy.openloop.plan_openloop`) and preparer
+   (`python -m baccy.openloop.prepare_openloop`) with the
+   [saved dates](openLoop-decisions.json). Run from the baccy checkout or pass
+   `--decisions` explicitly. Ask only about unresolved dates.
 2. Preview one session per show date. Keep discs separate in numeric order.
    Assign the two `unknown/xx-05-02` discs to 2003-05-03. Treat midnight as
    unknown time. Do not infer show length from summed disc durations.

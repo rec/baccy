@@ -25,9 +25,7 @@ class PrepareOpenLoopCommand(BaseModel, frozen=True):
 
     collection: Annotated[Path, tyro.conf.Positional]
     destination: Annotated[Path, tyro.conf.Positional]
-    decisions: Path = (
-        Path(__file__).resolve().parents[1] / 'plan/openLoop-decisions.json'
-    )
+    decisions: Path = plan_openloop.DECISIONS_PATH
     apply: bool = False
 
 

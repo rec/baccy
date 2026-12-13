@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.plan_openloop import (
+from baccy.openloop.plan_openloop import (
     main,
     plan_collection,
     plan_sessions,

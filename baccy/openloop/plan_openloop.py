@@ -11,7 +11,7 @@ from typing import Annotated
 import tyro
 from pydantic import BaseModel
 
-_DECISIONS_PATH = Path(__file__).resolve().parents[1] / 'plan/openLoop-decisions.json'
+DECISIONS_PATH = Path('plan/openLoop-decisions.json')
 
 
 class OpenLoopPlanCommand(BaseModel, frozen=True):
@@ -19,7 +19,7 @@ class OpenLoopPlanCommand(BaseModel, frozen=True):
 
     directory: Annotated[Path, tyro.conf.Positional]
     interactive: bool = False
-    decisions: Path = _DECISIONS_PATH
+    decisions: Path = DECISIONS_PATH
     sessions: bool = False
 
 
@@ -63,7 +63,7 @@ def main(arguments: list[str] | None = None) -> int:
 
 
 def review_collection(
-    directory: Path, interactive: bool = False, decisions_path: Path = _DECISIONS_PATH
+    directory: Path, interactive: bool = False, decisions_path: Path = DECISIONS_PATH
 ) -> None:
     """Ask only date questions; report technical concerns separately on stderr."""
     saved = _read_decisions(decisions_path)
@@ -119,7 +119,7 @@ def review_collection(
 
 
 def plan_sessions(
-    directory: Path, decisions_path: Path = _DECISIONS_PATH
+    directory: Path, decisions_path: Path = DECISIONS_PATH
 ) -> list[SessionProposal]:
     """Group dated discs into shows, without inventing inter-disc timings."""
     groups: dict[date, list[RecordingProposal]] = {}
@@ -140,7 +140,7 @@ def plan_sessions(
 
 
 def plan_collection(
-    directory: Path, decisions_path: Path = _DECISIONS_PATH
+    directory: Path, decisions_path: Path = DECISIONS_PATH
 ) -> list[RecordingProposal]:
     """Associate converted WAVs with originals and propose dates, not timestamps."""
     source = directory / 'source'

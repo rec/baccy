@@ -1,13 +1,16 @@
 import json
 import subprocess
 import sys
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 import pytest
 
-from scripts import repair_zero_frame_counts
-
 SCRIPT = Path(__file__).parents[1] / 'scripts' / 'repair_zero_frame_counts.py'
+spec = spec_from_file_location('repair_zero_frame_counts', SCRIPT)
+assert spec is not None and spec.loader is not None
+repair_zero_frame_counts = module_from_spec(spec)
+spec.loader.exec_module(repair_zero_frame_counts)
 
 
 @pytest.mark.parametrize('version', [None, 4, 5])

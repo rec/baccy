@@ -234,7 +234,7 @@ copy before running the repair tool. It rewrites journals using FLAC or WAV
 headers for records with zero frames.
 
 ```sh
-python -m scripts.repair_zero_frame_counts "$HOME/baccy/audio/totm"
+uv run scripts/repair_zero_frame_counts.py "$HOME/baccy/audio/totm"
 ```
 
 ## License
