@@ -49,6 +49,7 @@ reccy = {  git = "https://github.com/rec/reccy.git",tag = "v0.3.0"}
 dev = [
     "pytest>=9.2.0",
     "pytest-regressions>=2.11.0",
+    "pytest-xdist>=3.8.0",
     "pyupgrade>=3.21.2",
     "ruff>=0.17.6",
     "ty>=1.0.0",
